@@ -207,10 +207,10 @@ object MetricExplanations {
         strong momentum, favorable trend direction, and supportive volume patterns.<br/><br/>
         
         <strong>Typical characteristics:</strong><br/>
-        • RSI showing strength but not overbought<br/>
-        • MACD trending positive<br/>
-        • Price above key moving averages<br/>
-        • Strong relative volume<br/>
+        • Several rules point toward Buy at the same time<br/>
+        • On daily charts that can be an oversold RSI, MACD falling below its signal line, 
+        a close below the lower Bollinger band or a big down day (these read the other way 
+        on daily bars, because that is what 20 years of data showed)<br/>
         • High confidence score (70%+)
     """
     
@@ -243,7 +243,11 @@ object MetricExplanations {
         • Mixed indicator readings<br/>
         • Price in consolidation or range<br/>
         • Uncertainty in trend direction<br/>
-        • Low to moderate confidence
+        • Low to moderate confidence<br/><br/>
+        
+        <strong>Held-back Sells:</strong> a score that would be Sell or Strong Sell shows Hold (-29) 
+        unless at least 3 of the 7 rules point to Sell. The Avg and Mode figures show the score 
+        before this check.
     """
     
     const val SELL = """
@@ -253,7 +257,8 @@ object MetricExplanations {
         
         <strong>What this means:</strong><br/>
         Several technical indicators are bearish. There's reasonable concern 
-        for downward pressure, though not all indicators are aligned.<br/><br/>
+        for downward pressure, though not all indicators are aligned. A Sell shows only when at 
+        least 3 of the 7 rules point to Sell; otherwise the stock shows Hold.<br/><br/>
         
         <strong>Typical characteristics:</strong><br/>
         • Some bearish indicators present<br/>
@@ -272,45 +277,52 @@ object MetricExplanations {
         negative momentum, unfavorable trend direction, and concerning patterns.<br/><br/>
         
         <strong>Typical characteristics:</strong><br/>
-        • RSI showing weakness or oversold<br/>
-        • MACD trending negative<br/>
-        • Price below key moving averages<br/>
-        • High selling volume<br/>
+        • At least 3 of the 7 rules point toward Sell at the same time (with fewer, the stock 
+        shows Hold)<br/>
+        • On daily charts that can be an overbought RSI, MACD rising above its signal line, 
+        a close above the upper Bollinger band or a big up day (these read the other way 
+        on daily bars, because that is what 20 years of data showed)<br/>
         • High confidence score (70%+)
     """
     
     const val SCORE_CALCULATION = """
         <strong>How Scores are Calculated</strong><br/><br/>
         
-        The signal score is an aggregate of multiple technical indicators, 
-        weighted by their reliability and current market conditions.<br/><br/>
+        Seven rules each give points toward Buy (+) or Sell (−) when they fire: moving-average 
+        crossover, RSI, MACD, Bollinger Bands, a volume spike, a 20-day breakout and today's move 
+        against its usual size. Only the rules that fire count. If two or more give the same 
+        points (rounded to 5), that is the score; otherwise it is their average.<br/><br/>
         
-        <strong>Components:</strong><br/>
-        • RSI (momentum)<br/>
-        • MACD (trend and momentum)<br/>
-        • Moving averages (trend)<br/>
-        • Volume patterns (confirmation)<br/>
-        • Volatility measures (risk)<br/><br/>
+        <strong>Daily charts:</strong> MACD, Bollinger Bands and big moves count the other way 
+        round, because in 20 years of daily data their "bullish" readings were followed by 
+        weaker returns.<br/><br/>
         
-        <strong>AI vs Rule-Based:</strong><br/>
-        • <strong>Rule-Based Score:</strong> Traditional technical analysis formulas<br/>
-        • <strong>AI Score:</strong> LLM analysis considering context, patterns, 
-        and relationships between indicators<br/><br/>
+        <strong>Sell needs agreement:</strong> a Sell or Strong Sell shows only when at least 3 
+        of the 7 rules point to Sell; otherwise the score is held at -29 (Hold). Tested on 598 
+        stocks the lab had never used, this cut Sells about tenfold (from 5.3 to 0.5 per stock 
+        per year). Acted on a day later, it did 0.9% a year better than unfiltered Sells and 
+        about the same as simply holding.<br/><br/>
         
-        The AI score may differ from rule-based scores when it detects nuanced 
-        patterns or market contexts that simple rules miss.
+        <strong>AI Score:</strong> Gemma's score is shown on its own and does not change the 
+        badge.<br/><br/>
+        
+        In 20 years of back-tests, following these ratings did not beat simply holding the 
+        stocks. Treat them as information, not advice.
     """
     
     const val CONFIDENCE = """
         <strong>Confidence Score</strong><br/><br/>
         
-        Measures how much the indicators agree and how reliable the signal is.<br/><br/>
+        How strongly and how unanimously the rules point one way.<br/><br/>
         
-        <strong>What affects confidence:</strong><br/>
-        • <strong>Indicator Agreement:</strong> Do all indicators point the same way?<br/>
-        • <strong>Volatility:</strong> Lower volatility = higher confidence<br/>
-        • <strong>Pattern Clarity:</strong> Clear trends = higher confidence<br/>
-        • <strong>Volume Confirmation:</strong> Strong volume = higher confidence<br/><br/>
+        <strong>How it is worked out:</strong><br/>
+        • <strong>50% the score's size:</strong> a score of ±100 earns all of this part<br/>
+        • <strong>40% agreement:</strong> the share of firing rules that point the same way as 
+        their average<br/>
+        • <strong>10% calm:</strong> how far the price usually moves in a day. When the score uses 
+        daily bars (Weeks, Months, Years) this is half the width of tomorrow's likely range; on 
+        10-minute bars (Hours, Days) it is the average true range. A stock that usually moves 5% a 
+        day or more earns none of this part.<br/><br/>
         
         <strong>Ranges:</strong><br/>
         • 70-100%: High confidence<br/>

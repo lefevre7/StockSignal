@@ -87,6 +87,16 @@ class StockRepository @Inject constructor(
         }
     }
 
+    /**
+     * Five years of daily bars for the likely-range band and the unusual-move flag. Shares the 5Y
+     * chart's cache (24 hours), so it costs at most one request per stock per day, and never stores a
+     * signal event.
+     */
+    suspend fun getDailyHistory(
+        symbol: String,
+        forceRefresh: Boolean = false
+    ): Result<List<PriceCandle>> = getSeries(symbol, ChartRange.FIVE_YEAR, forceRefresh, eventType = null)
+
     suspend fun getFreshCachedSeries(
         symbol: String,
         range: ChartRange

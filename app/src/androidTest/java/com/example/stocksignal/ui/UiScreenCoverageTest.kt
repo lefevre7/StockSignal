@@ -12,6 +12,7 @@ import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -28,6 +29,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.example.stocksignal.data.settings.NotificationFrequency
 import com.example.stocksignal.data.settings.NotificationType
 import com.example.stocksignal.data.stooq.model.MarketMoverDirection
+import com.example.stocksignal.domain.signal.UnusualMove
 import com.example.stocksignal.ui.marketmovers.MarketMoversScreen
 import com.example.stocksignal.ui.marketmovers.MarketMoversUiState
 import com.example.stocksignal.ui.notes.NotesScreen
@@ -152,7 +154,9 @@ class UiScreenCoverageTest {
         composeRule.setStockSignalContent {
             WatchlistScreen(
                 items = listOf(
-                    sampleWatchlistCardState(symbol = "AAPL"),
+                    sampleWatchlistCardState(symbol = "AAPL").copy(
+                        unusualMove = UnusualMove(changePercent = 7.8, multiple = 3.4, usualPercent = 2.3)
+                    ),
                     sampleWatchlistCardState(symbol = "MSFT", aiGenerationState = com.example.stocksignal.ui.model.AiGenerationState.QUEUED)
                 ),
                 errorMessage = "Market data degraded",
@@ -173,6 +177,9 @@ class UiScreenCoverageTest {
         composeRule.onNodeWithText("Stooq blocked: Requests paused.").assertIsDisplayed()
         composeRule.onNodeWithText("Market data degraded").assertIsDisplayed()
         composeRule.onNodeWithText("AAPL").assertIsDisplayed()
+        composeRule.onNodeWithTag("watchlist_unusual_move_AAPL", useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithText("Unusual move: +7.8% today, 3.4× its usual ±2.3%").assertExists()
+        assertTrue(composeRule.onAllNodesWithTag("watchlist_unusual_move_MSFT", useUnmergedTree = true).fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithText("Add note").fetchSemanticsNodes().isNotEmpty())
         composeRule.onNodeWithTag("watchlist_remove_AAPL", useUnmergedTree = true).performScrollTo().performClick()
         composeRule.onNodeWithTag("watchlist_snooze_AAPL", useUnmergedTree = true).performScrollTo().performClick()
@@ -432,6 +439,25 @@ class UiScreenCoverageTest {
         }
 
         composeRule.onNodeWithText("AAPL").assertIsDisplayed()
+        composeRule.onNodeWithTag("stock_band_summary").assertIsDisplayed()
+        composeRule.onNodeWithText("Unusual move: +7.8% today, 3.4× its usual ±2.3%").assertExists()
+        assertTrue(composeRule.onAllNodesWithTag("stock_sell_held_back").fetchSemanticsNodes().isEmpty())
+        composeRule.runOnUiThread {
+            state = state.copy(
+                signal = sampleSignalResult(score = -29).copy(
+                    averageScore = -60,
+                    modeScore = null,
+                    modelScores = mapOf("zscore" to -60),
+                    sellHeldBack = true
+                )
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("stock_sell_held_back").assertExists()
+        composeRule.onNodeWithText("Sell held back: only 1 of the 7 rules points to Sell, and a Sell needs 3.")
+            .assertExists()
+        composeRule.runOnUiThread { state = state.copy(signal = sampleSignalResult()) }
+        composeRule.waitForIdle()
         composeRule.onNodeWithText("Indicator alerts").assertIsDisplayed()
         composeRule.onNodeWithText("Save").performClick()
         composeRule.onNodeWithText("Download translation and scoring model").assertIsDisplayed()
@@ -439,6 +465,12 @@ class UiScreenCoverageTest {
         composeRule.waitUntil(timeoutMillis = 5_000) {
             composeRule.onAllNodesWithText("Download translation and scoring model").fetchSemanticsNodes().isEmpty()
         }
+        composeRule.onNodeWithTag("stock_range_6m").performScrollTo().performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) { selectedRange == "6M" }
+        assertTrue(
+            composeRule.onAllNodesWithContentDescription("Shaded: likely range in 3 months", substring = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        )
         composeRule.onNodeWithTag("stock_range_5d").performScrollTo().performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) { selectedRange == "5D" }
         composeRule.runOnUiThread { selectedTab = StockDetailTab.METRICS }

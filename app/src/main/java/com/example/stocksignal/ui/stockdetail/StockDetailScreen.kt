@@ -106,6 +106,13 @@ import com.example.stocksignal.ui.components.SignalChip
 import com.example.stocksignal.ui.components.SignalScoreRow
 import com.example.stocksignal.ui.components.StockCard
 import com.example.stocksignal.ui.components.TagChip
+import com.example.stocksignal.ui.components.UnusualMoveChip
+import com.example.stocksignal.domain.signal.BandMethod
+import com.example.stocksignal.domain.signal.RangeBand
+import com.example.stocksignal.domain.signal.SignalEngine
+import com.example.stocksignal.domain.signal.UnusualMove
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import com.example.stocksignal.ui.components.CompanyExchangeText
 import com.example.stocksignal.ui.components.HtmlText
 import com.example.stocksignal.ui.theme.StockSignalDimens
@@ -255,13 +262,15 @@ fun StockDetailScreen(
             PriceSignalSection(
                 series = state.series,
                 signal = state.signal,
-                range = state.range,
-                aiGenerationState = state.aiGenerationState
+                range = state.scoringRange ?: state.range,
+                aiGenerationState = state.aiGenerationState,
+                band = state.band,
+                unusualMove = state.unusualMove
             )
             Spacer(modifier = Modifier.height(16.dp))
 
             ChartFrame(title = "Price") {
-                PriceChart(series = state.series)
+                PriceChart(series = state.series, band = state.band.takeIf { state.range.showsBandCone() })
                 Spacer(modifier = Modifier.height(12.dp))
                 RangeChips(
                     selected = state.range,
@@ -302,7 +311,7 @@ fun StockDetailScreen(
                     onRetryTranslationDownload = onRetryTranslationDownload,
                     onDownloadOfflineModel = onDownloadOfflineModel
                 )
-                StockDetailTab.SIGNALS -> SignalsTab(signal = state.signal, range = state.range)
+                StockDetailTab.SIGNALS -> SignalsTab(signal = state.signal, range = state.scoringRange ?: state.range)
                 StockDetailTab.HISTORY -> HistoryTab(
                     history = state.history,
                     highlightEventId = state.highlightEventId
@@ -477,7 +486,9 @@ private fun PriceSignalSection(
     series: List<PriceCandle>,
     signal: SignalResult?,
     range: ChartRange,
-    aiGenerationState: AiGenerationState = AiGenerationState.IDLE
+    aiGenerationState: AiGenerationState = AiGenerationState.IDLE,
+    band: RangeBand? = null,
+    unusualMove: UnusualMove? = null
 ) {
     val last = series.lastOrNull()
     val prev = series.getOrNull(series.lastIndex - 1)
@@ -519,6 +530,11 @@ private fun PriceSignalSection(
                     text = "Updated $updatedAt",
                     style = MaterialTheme.typography.bodySmall
                 )
+                band?.let { BandSummary(band = it) }
+                unusualMove?.let {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    UnusualMoveChip(move = it, modifier = Modifier.testTag("stock_unusual_move"))
+                }
                 Spacer(modifier = Modifier.height(8.dp))
                 SignalChip(tier = signalTier, label = signalTier.label)
                 Spacer(modifier = Modifier.height(4.dp))
@@ -549,6 +565,15 @@ private fun PriceSignalSection(
         )
         Spacer(modifier = Modifier.height(6.dp))
         AverageModeRow(signal = signal)
+        signal?.takeIf { it.sellHeldBack }?.let { held ->
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = sellHeldBackLabel(SignalEngine.sellVotes(held.modelScores.values)),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                modifier = Modifier.testTag("stock_sell_held_back")
+            )
+        }
         Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = signalTier.summary,
@@ -557,6 +582,50 @@ private fun PriceSignalSection(
         )
     }
 }
+
+@Composable
+private fun BandSummary(band: RangeBand) {
+    Spacer(modifier = Modifier.height(6.dp))
+    Text(
+        text = "Likely range in ${bandHorizonLabel(band.horizonDays)}: " +
+            "${formatPrice(band.low)} – ${formatPrice(band.high)}",
+        style = MaterialTheme.typography.bodySmall,
+        modifier = Modifier.testTag("stock_band_summary")
+    )
+    Text(
+        text = "8 in 10 chance · " + when (band.method) {
+            BandMethod.GARCH -> "GARCH"
+            BandMethod.EWMA -> "EWMA (under a year of history)"
+        },
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+    )
+}
+
+internal fun bandHorizonLabel(days: Int): String = when (days) {
+    5 -> "1 week"
+    21 -> "3 weeks"
+    63 -> "3 months"
+    else -> "$days trading days"
+}
+
+/** The line under the score when a Sell was held back because too few rules agreed with it. */
+internal fun sellHeldBackLabel(sellVotes: Int): String {
+    val verb = if (sellVotes == 1) "points" else "point"
+    return "Sell held back: only $sellVotes of the 7 rules $verb to Sell, and a Sell needs " +
+        "${SignalEngine.MIN_SELL_AGREEMENT}."
+}
+
+
+/** Share of the chart's width used for candles when the likely-range cone is shown. */
+private const val BAND_PLOT_FRACTION = 0.78f
+
+/** Room kept free at the right edge for the price labels. */
+private const val BAND_LABEL_GUTTER = 112f
+
+/** The likely-range cone is drawn on the daily-candle views only. */
+internal fun ChartRange.showsBandCone(): Boolean =
+    this == ChartRange.SIX_MONTH || this == ChartRange.ONE_YEAR || this == ChartRange.FIVE_YEAR
 
 @Composable
 private fun AverageModeRow(signal: SignalResult?) {
@@ -890,7 +959,7 @@ private fun SignalsTab(signal: SignalResult?, range: ChartRange) {
                         "bb" -> "BB"
                         "volume" -> "Vol"
                         "breakout" -> "Break"
-                        "zscore" -> "Z-Score"
+                        "zscore" -> "Big move"
                         else -> metric
                     }
                     TagChip(label = "$displayName $score")
@@ -1130,7 +1199,7 @@ private fun TagManagementSheet(
 }
 
 @Composable
-private fun PriceChart(series: List<PriceCandle>) {
+private fun PriceChart(series: List<PriceCandle>, band: RangeBand? = null) {
     if (series.size < 2) {
         Text(text = "No chart data", style = MaterialTheme.typography.bodySmall)
         return
@@ -1145,9 +1214,15 @@ private fun PriceChart(series: List<PriceCandle>) {
     val displayCandle = touchedCandle ?: currentCandle
 
     // Calculate price and volume ranges
-    val minPrice = series.minOfOrNull { minOf(it.low, it.open, it.close) } ?: 0.0
-    val maxPrice = series.maxOfOrNull { maxOf(it.high, it.open, it.close) } ?: 1.0
+    val seriesMin = series.minOfOrNull { minOf(it.low, it.open, it.close) } ?: 0.0
+    val seriesMax = series.maxOfOrNull { maxOf(it.high, it.open, it.close) } ?: 1.0
+    // With a band, the right-hand part of the chart shows the likely range ahead, so the price axis
+    // must reach the band's edges too.
+    val minPrice = band?.let { minOf(seriesMin, it.low) } ?: seriesMin
+    val maxPrice = band?.let { maxOf(seriesMax, it.high) } ?: seriesMax
     val priceRange = (maxPrice - minPrice).takeIf { it > 0.0 } ?: 1.0
+    val plotFraction = if (band != null) BAND_PLOT_FRACTION else 1f
+    val bandColor = MaterialTheme.colorScheme.primary
     
     val maxVolume = series.maxOfOrNull { it.volume } ?: 1L
 
@@ -1174,6 +1249,10 @@ private fun PriceChart(series: List<PriceCandle>) {
                 .semantics {
                     contentDescription = "Price candlestick chart with ${series.size} data points. " +
                         "Current price: ${formatPrice(currentCandle.close)}. " +
+                        (band?.let {
+                            "Shaded: likely range in ${bandHorizonLabel(it.horizonDays)}, " +
+                                "${formatPrice(it.low)} to ${formatPrice(it.high)}. "
+                        } ?: "") +
                         "Drag to explore historical data."
                 }
         ) {
@@ -1183,14 +1262,14 @@ private fun PriceChart(series: List<PriceCandle>) {
                     .pointerInput(series) {
                         detectDragGestures(
                             onDragStart = { offset ->
-                                val index = (offset.x / size.width * series.size).toInt()
+                                val index = (offset.x / (size.width * plotFraction) * series.size).toInt()
                                     .coerceIn(0, series.size - 1)
                                 touchedIndex = index
                                 touchPosition = offset
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                             },
                             onDrag = { change, _ ->
-                                val index = (change.position.x / size.width * series.size).toInt()
+                                val index = (change.position.x / (size.width * plotFraction) * series.size).toInt()
                                     .coerceIn(0, series.size - 1)
                                 if (touchedIndex != index) {
                                     touchedIndex = index
@@ -1208,7 +1287,7 @@ private fun PriceChart(series: List<PriceCandle>) {
                     .pointerInput(series) {
                         detectTapGestures(
                             onTap = { offset ->
-                                val index = (offset.x / size.width * series.size).toInt()
+                                val index = (offset.x / (size.width * plotFraction) * series.size).toInt()
                                     .coerceIn(0, series.size - 1)
                                 touchedIndex = if (touchedIndex == index) null else index
                                 touchPosition = if (touchedIndex != null) offset else null
@@ -1220,7 +1299,8 @@ private fun PriceChart(series: List<PriceCandle>) {
                 val chartHeight = size.height * 0.7f  // 70% for price chart
                 val volumeHeight = size.height * 0.25f  // 25% for volume
                 val volumeTop = chartHeight + (size.height * 0.05f)  // 5% gap
-                val candleWidth = (size.width / series.size) * 0.7f
+                val slotWidth = size.width * plotFraction / series.size
+                val candleWidth = slotWidth * 0.7f
                 
                 // Draw Y-axis price labels (right side)
                 val priceSteps = 5
@@ -1256,7 +1336,7 @@ private fun PriceChart(series: List<PriceCandle>) {
                 for (i in 0..timeSteps) {
                     val index = (series.size - 1) * i / timeSteps
                     val candle = series[index]
-                    val x = (size.width / series.size) * (index + 0.5f)
+                    val x = slotWidth * (index + 0.5f)
                     
                     drawContext.canvas.nativeCanvas.apply {
                         val paint = android.graphics.Paint().apply {
@@ -1275,7 +1355,7 @@ private fun PriceChart(series: List<PriceCandle>) {
                 
                 // Draw candlesticks and volume bars
                 series.forEachIndexed { index, candle ->
-                    val x = (size.width / series.size) * (index + 0.5f)
+                    val x = slotWidth * (index + 0.5f)
                     val isUp = candle.close >= candle.open
                     val candleColor = if (isUp) Color(0xFF26A69A) else Color(0xFFEF5350)
                     
@@ -1324,6 +1404,23 @@ private fun PriceChart(series: List<PriceCandle>) {
                     )
                 }
                 
+                // Likely range ahead: a cone from the latest price to the band's edges at the horizon
+                band?.let { b ->
+                    fun yOf(price: Double): Float =
+                        chartHeight - ((price - minPrice) / priceRange * chartHeight).toFloat()
+                    val startX = slotWidth * (series.size - 0.5f)
+                    val endX = maxOf(startX + 1f, size.width - BAND_LABEL_GUTTER)
+                    val step = (endX - startX) / b.horizonDays
+                    val cone = Path().apply {
+                        moveTo(startX, yOf(b.center))
+                        for (day in 1..b.horizonDays) lineTo(startX + step * day, yOf(b.highs[day - 1]))
+                        for (day in b.horizonDays downTo 1) lineTo(startX + step * day, yOf(b.lows[day - 1]))
+                        close()
+                    }
+                    drawPath(cone, color = bandColor.copy(alpha = 0.18f))
+                    drawPath(cone, color = bandColor.copy(alpha = 0.7f), style = Stroke(width = 2f))
+                }
+
                 // Draw crosshair vertical line if touching
                 touchPosition?.let { pos ->
                     drawLine(

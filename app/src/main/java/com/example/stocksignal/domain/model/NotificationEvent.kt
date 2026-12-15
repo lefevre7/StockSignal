@@ -30,11 +30,15 @@ data class NotificationEvent(
     val delivered: Boolean,
     val reasons: List<SignalReason>
 ) {
+    /**
+     * The badge, tier, sorting and alerts use the rule-based score. Gemma's score, when there is one,
+     * is shown on its own as the AI Score and no longer replaces it.
+     */
     val displayScore: Int
-        get() = aiScore ?: score
+        get() = score
 
     val displayConfidence: Int?
-        get() = aiConfidence ?: confidence
+        get() = confidence
 
     val tier: SignalTier
         get() = SignalTier.fromScore(displayScore)

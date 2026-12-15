@@ -17,6 +17,14 @@ import com.example.stocksignal.data.settings.SettingsRepository
 import com.example.stocksignal.data.stooq.model.Result as StooqResult
 import com.example.stocksignal.data.stooq.repository.MarketMoversRepository
 import com.example.stocksignal.domain.model.ChartRange
+import com.example.stocksignal.data.local.model.MarketMoverItem
+import com.example.stocksignal.data.local.model.MarketMoversSnapshot
+import com.example.stocksignal.data.stooq.model.MarketMoverDirection
+import com.example.stocksignal.domain.model.AlertDirection
+import com.example.stocksignal.domain.model.IndicatorAlertJson
+import com.example.stocksignal.domain.model.IndicatorAlertSetting
+import com.example.stocksignal.domain.model.IndicatorMetric
+import com.example.stocksignal.domain.signal.RuleBasedSignalModel
 import com.example.stocksignal.domain.model.PriceCandle
 import com.example.stocksignal.domain.model.SignalResult
 import io.mockk.coEvery
@@ -69,7 +77,8 @@ class NotificationWindowRunnerTest {
 
     private fun settings(
         notificationTypes: Set<NotificationType> = setOf(NotificationType.WATCHLIST),
-        frequency: NotificationFrequency = NotificationFrequency.THREE_PER_DAY
+        frequency: NotificationFrequency = NotificationFrequency.THREE_PER_DAY,
+        holdingPeriod: HoldingPeriod = HoldingPeriod.MONTHS
     ) = AppSettings(
         frequency = frequency,
         notificationTypes = notificationTypes,
@@ -82,7 +91,7 @@ class NotificationWindowRunnerTest {
         immediatePostsEnabled = false,
         offlineTranslationEnabled = false,
         onboardingCompleted = true,
-        holdingPeriod = HoldingPeriod.MONTHS
+        holdingPeriod = holdingPeriod
     )
 
     private fun disabledItem(symbol: String = "AAPL.US") = WatchlistItemEntity(
@@ -235,6 +244,131 @@ class NotificationWindowRunnerTest {
         assertEquals(NotificationWindowRunner.RunOutcome.SUCCESS, result)
         // Both paths were attempted
         coVerify { marketMoversRepository.getMarketMoversBatch(any(), any(), any()) }
+    }
+
+    // ============== Daily bars for Weeks, Months and Years (answer 11A) ==============
+
+    private fun stubWatchlistRun(now: LocalDateTime, holdingPeriod: HoldingPeriod, item: WatchlistItemEntity = eligibleItem()) {
+        every { settingsRepository.settingsFlow } returns flowOf(settings(holdingPeriod = holdingPeriod))
+        every { backgroundRunPolicy.windowSkipReason(any(), any()) } returns null
+        coEvery { watchlistRepository.getAll() } returns listOf(item)
+        coEvery { stockRepository.getStockOverview(any()) } returns StooqResult.Error(Exception("no overview"), "no overview")
+        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any()) } returns sampleSignal(now)
+        coEvery { signalsRepository.isInCooldown(any(), any(), any()) } returns false
+        coEvery { signalsRepository.recordEvent(any()) } just runs
+        coEvery { notificationQueueProcessor.processCandidates(any(), any()) } just runs
+    }
+
+    private fun dailyCandles(end: LocalDateTime, days: Int) =
+        (days downTo 0).map { k -> PriceCandle(end.minusDays(k.toLong()), 100.0, 101.0, 99.0, 100.0 + k % 3, 1_000L) }
+
+    @Test
+    fun `months scores six months of daily bars instead of the intraday series`() = runTest {
+        val now = LocalDateTime.now()
+        stubWatchlistRun(now, HoldingPeriod.MONTHS)
+        coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns StooqResult.Success(sampleCandles(now, 25))
+        coEvery { stockRepository.getDailySeriesFallback("AAPL.US", ChartRange.SIX_MONTH) } returns
+            StooqResult.Success(dailyCandles(now.minusDays(1), 300))
+
+        assertEquals(NotificationWindowRunner.RunOutcome.SUCCESS, buildRunner().run("win1"))
+
+        coVerify { stockRepository.getDailySeriesFallback("AAPL.US", ChartRange.SIX_MONTH) }
+        coVerify {
+            signalsRepository.computeSignal(
+                "AAPL.US",
+                match { RuleBasedSignalModel.isDailyBars(it) && it.size in 170..190 },
+                ChartRange.SIX_MONTH,
+                any(),
+                any()
+            )
+        }
+    }
+
+    @Test
+    fun `daily bars that already cover the window are cut, not fetched again`() = runTest {
+        val now = LocalDateTime.now()
+        stubWatchlistRun(now, HoldingPeriod.MONTHS)
+        coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns
+            StooqResult.Success(dailyCandles(now.minusMinutes(1), 300))
+
+        buildRunner().run("win1")
+
+        coVerify(exactly = 0) { stockRepository.getDailySeriesFallback(any(), any()) }
+        coVerify {
+            signalsRepository.computeSignal("AAPL.US", match { it.size in 170..190 }, ChartRange.SIX_MONTH, any(), any())
+        }
+    }
+
+    @Test
+    fun `a failed daily fetch scores the fetched series`() = runTest {
+        val now = LocalDateTime.now()
+        val intraday = sampleCandles(now, 25)
+        stubWatchlistRun(now, HoldingPeriod.YEARS)
+        coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns StooqResult.Success(intraday)
+        coEvery { stockRepository.getDailySeriesFallback("AAPL.US", ChartRange.FIVE_YEAR) } returns
+            StooqResult.Error(Exception("blocked"), "blocked")
+
+        buildRunner().run("win1")
+
+        coVerify { signalsRepository.computeSignal("AAPL.US", intraday, ChartRange.ONE_DAY, any(), any()) }
+    }
+
+    @Test
+    fun `hours keeps scoring the intraday series`() = runTest {
+        val now = LocalDateTime.now()
+        val intraday = sampleCandles(now, 25)
+        stubWatchlistRun(now, HoldingPeriod.HOURS)
+        coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns StooqResult.Success(intraday)
+
+        buildRunner().run("win1")
+
+        coVerify(exactly = 0) { stockRepository.getDailySeriesFallback(any(), any()) }
+        coVerify { signalsRepository.computeSignal("AAPL.US", intraday, ChartRange.ONE_DAY, any(), any()) }
+    }
+
+    @Test
+    fun `indicator-alert events carry the score from the item's daily bars`() = runTest {
+        val now = LocalDateTime.now()
+        val alerts = IndicatorAlertJson.toJson(
+            listOf(IndicatorAlertSetting(IndicatorMetric.RSI_14, 30.0, AlertDirection.BELOW, enabled = true))
+        )
+        stubWatchlistRun(now, HoldingPeriod.MONTHS, eligibleItem().copy(indicatorAlertsJson = alerts))
+        coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns StooqResult.Success(sampleCandles(now, 25))
+        coEvery { stockRepository.getDailySeriesFallback("AAPL.US", ChartRange.SIX_MONTH) } returns
+            StooqResult.Success(dailyCandles(now.minusDays(1), 300))
+
+        buildRunner().run("win1")
+
+        coVerify(exactly = 2) {
+            signalsRepository.computeSignal("AAPL.US", any(), ChartRange.SIX_MONTH, any(), any())
+        }
+    }
+
+    @Test
+    fun `market movers score daily bars for months`() = runTest {
+        val now = LocalDateTime.now()
+        every { settingsRepository.settingsFlow } returns flowOf(settings(setOf(NotificationType.MARKET_MOVERS)))
+        every { backgroundRunPolicy.windowSkipReason(any(), any()) } returns null
+        coEvery { watchlistRepository.getAll() } returns emptyList()
+        val mover = MarketMoverItem("NVDA.US", "Nvidia", null, 100.0, 5.0, 1, null, null)
+        coEvery { marketMoversRepository.getMarketMoversBatch(any(), any(), any()) } returns StooqResult.Success(
+            MarketMoversRepository.BatchSnapshots(
+                snapshots = mapOf(MarketMoverDirection.INCREASERS to MarketMoversSnapshot(listOf(mover), now, false, false)),
+                liveErrorMessage = null,
+                liveException = null
+            )
+        )
+        coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns StooqResult.Success(sampleCandles(now, 25))
+        coEvery { stockRepository.getDailySeriesFallback("NVDA.US", ChartRange.SIX_MONTH) } returns
+            StooqResult.Success(dailyCandles(now.minusDays(1), 300))
+        coEvery { stockRepository.getStockOverview(any()) } returns StooqResult.Error(Exception("no overview"), "no overview")
+        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any()) } returns sampleSignal(now)
+
+        buildRunner().run("win1")
+
+        coVerify {
+            signalsRepository.computeSignal("NVDA.US", match { RuleBasedSignalModel.isDailyBars(it) }, ChartRange.SIX_MONTH, any(), any())
+        }
     }
 
     // ============== Helpers ==============

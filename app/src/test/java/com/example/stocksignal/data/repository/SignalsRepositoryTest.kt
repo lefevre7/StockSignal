@@ -111,7 +111,9 @@ class SignalsRepositoryTest {
         assertEquals(64, result.aiConfidence)
         assertEquals(aiResult.summary, result.aiSummary)
         assertEquals(aiReasons, result.aiReasons)
-        assertEquals(72, result.displayScore)
+        // The badge keeps the rule-based score; Gemma's score is shown on its own.
+        assertEquals(result.score, result.displayScore)
+        assertEquals(result.confidence, result.displayConfidence)
     }
 
     @Test

@@ -32,6 +32,7 @@ import com.example.stocksignal.domain.model.SignalReason
 import com.example.stocksignal.domain.model.SignalResult
 import com.example.stocksignal.domain.model.StockNewsItem
 import com.example.stocksignal.domain.model.StockOverview
+import com.example.stocksignal.domain.signal.BandMethod
 import com.example.stocksignal.testutil.MainDispatcherRule
 import com.example.stocksignal.ui.model.AiGenerationState
 import io.mockk.coEvery
@@ -47,6 +48,7 @@ import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -131,6 +133,8 @@ class StockDetailViewModelTest {
         coEvery { stockRepository.getStockOverview(any(), any()) } returns
             Result.Error(IllegalStateException("Overview unavailable"), "Overview unavailable")
         coEvery { stockRepository.updateOverviewNews(any(), any()) } just runs
+        coEvery { stockRepository.getDailyHistory(any(), any()) } returns
+            Result.Error(IllegalStateException("Daily history unavailable"), "Daily history unavailable")
 
         coEvery { intradayDataExporter.exportToCSV(any(), any()) } returns ExportResult.NoData
 
@@ -435,6 +439,121 @@ class StockDetailViewModelTest {
             assertEquals("Export failed: disk full", viewModel.uiState.value.exportMessage)
         } finally {
             exportFile.delete()
+        }
+    }
+
+    @Test
+    fun `likely-range band and unusual move come from five years of daily bars`() = runTest(mainDispatcherRule.dispatcher) {
+        val quiet = dailyBars(400)
+        val jumped = quiet.dropLast(1) + quiet.last().copy(close = quiet[quiet.size - 2].close * 1.25)
+        coEvery { stockRepository.getDailyHistory("AMD", false) } returns Result.Success(jumped)
+
+        val viewModel = createViewModel()
+        viewModel.setTicker("AMD")
+        advanceUntilIdle()
+
+        val band = requireNotNull(viewModel.uiState.value.band)
+        assertEquals(BandMethod.GARCH, band.method)
+        assertEquals("Months holding period -> 3-month band", 63, band.horizonDays)
+        assertEquals(jumped.last().close, band.center, 0.0)
+        assertTrue(band.low < band.center && band.center < band.high)
+        val move = requireNotNull(viewModel.uiState.value.unusualMove)
+        assertEquals(25.0, move.changePercent, 1e-6)
+        assertTrue(move.multiple >= 3.0)
+    }
+
+    @Test
+    fun `band centres on a newer chart price and clears when daily bars fail`() = runTest(mainDispatcherRule.dispatcher) {
+        val daily = dailyBars(400)
+        val lastDay = daily.last().time
+        val chart = listOf(
+            PriceCandle(lastDay.plusDays(1).withHour(10), 1.0, 1.0, 1.0, daily.last().close * 1.004, 10L),
+            PriceCandle(lastDay.plusDays(1).withHour(11), 1.0, 1.0, 1.0, daily.last().close * 1.01, 10L)
+        )
+        coEvery { stockRepository.getDailyHistory("AMD", false) } returns Result.Success(daily)
+        coEvery { stockRepository.getSeriesForDetail("AMD", ChartRange.ONE_DAY, false) } returns Result.Success(chart)
+        coEvery { stockRepository.getSeriesForDetail("AMD", ChartRange.SIX_MONTH, false) } returns
+            Result.Success(daily.takeLast(126))
+
+        val viewModel = createViewModel()
+        viewModel.setTicker("AMD")
+        advanceUntilIdle()
+        assertEquals(chart.last().close, viewModel.uiState.value.band!!.center, 0.0)
+        assertNull("a 1% move is ordinary", viewModel.uiState.value.unusualMove)
+
+        // A chart that loads after the daily bars recentres the band on its own latest price.
+        viewModel.selectRange(ChartRange.SIX_MONTH)
+        advanceUntilIdle()
+        assertEquals(daily.last().close, viewModel.uiState.value.band!!.center, 0.0)
+
+        coEvery { stockRepository.getDailyHistory("AMD", true) } returns
+            Result.Error(IllegalStateException("blocked"), "blocked")
+        viewModel.refresh()
+        advanceUntilIdle()
+        coVerify { stockRepository.getDailyHistory("AMD", true) }
+        assertNull(viewModel.uiState.value.band)
+        assertNull(viewModel.uiState.value.unusualMove)
+    }
+
+    @Test
+    fun `switching ticker cancels the old ticker's daily-bar load`() = runTest(mainDispatcherRule.dispatcher) {
+        val gate = CompletableDeferred<Unit>()
+        coEvery { stockRepository.getDailyHistory("OLD", any()) } coAnswers {
+            gate.await()
+            Result.Success(dailyBars(400))
+        }
+
+        val viewModel = createViewModel()
+        viewModel.refresh() // no ticker yet: nothing to load
+        advanceUntilIdle()
+        coVerify(exactly = 0) { stockRepository.getDailyHistory(any(), any()) }
+
+        viewModel.setTicker("OLD")
+        advanceUntilIdle()
+        viewModel.setTicker("NEW")
+        advanceUntilIdle()
+        gate.complete(Unit)
+        advanceUntilIdle()
+
+        assertEquals("NEW", viewModel.uiState.value.ticker)
+        assertNull(viewModel.uiState.value.band)
+    }
+
+    @Test
+    fun `months scores daily bars whatever chart is shown, hours scores the chart`() = runTest(mainDispatcherRule.dispatcher) {
+        val daily = dailyBars(400)
+        val lastDay = daily.last().time
+        val chart = (0 until 40).map { i ->
+            val c = daily.last().close * (1 + 0.001 * kotlin.math.sin(i * 0.9))
+            PriceCandle(lastDay.plusDays(1).withHour(9).plusMinutes(10L * i), c, c, c, c, 10L)
+        }
+        coEvery { stockRepository.getDailyHistory("AMD", any()) } returns Result.Success(daily)
+        coEvery { stockRepository.getSeriesForDetail("AMD", ChartRange.ONE_DAY, any()) } returns Result.Success(chart)
+
+        val viewModel = createViewModel()
+        viewModel.setTicker("AMD")
+        advanceUntilIdle()
+        assertEquals(ChartRange.SIX_MONTH, viewModel.uiState.value.scoringRange)
+        coVerify {
+            signalsRepository.checkCachedSignal(
+                "AMD",
+                match { com.example.stocksignal.domain.signal.RuleBasedSignalModel.isDailyBars(it) && it.size in 170..190 },
+                ChartRange.SIX_MONTH
+            )
+        }
+
+        settingsFlow.value = testSettings().copy(holdingPeriod = HoldingPeriod.HOURS)
+        viewModel.refresh()
+        advanceUntilIdle()
+        assertEquals(ChartRange.ONE_DAY, viewModel.uiState.value.scoringRange)
+        coVerify { signalsRepository.checkCachedSignal("AMD", chart, ChartRange.ONE_DAY) }
+    }
+
+    private fun dailyBars(count: Int): List<PriceCandle> {
+        val start = LocalDateTime.of(2024, 6, 3, 0, 0)
+        return (0 until count).map { i ->
+            val close = 100.0 * kotlin.math.exp(0.01 * kotlin.math.sin(i * 0.7) + 0.0003 * i)
+            PriceCandle(start.plusDays(i.toLong()), close, close, close, close, 1_000_000L)
         }
     }
 

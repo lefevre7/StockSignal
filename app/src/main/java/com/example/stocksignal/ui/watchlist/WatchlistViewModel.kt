@@ -8,6 +8,9 @@ import com.example.stocksignal.data.local.repository.WatchlistRepository
 import com.example.stocksignal.data.repository.SignalsRepository
 import com.example.stocksignal.data.repository.StockRepository
 import com.example.stocksignal.data.settings.SettingsRepository
+import com.example.stocksignal.domain.signal.RangeBandCalculator
+import com.example.stocksignal.domain.signal.ScoringBars
+import com.example.stocksignal.domain.signal.UnusualMove
 import com.example.stocksignal.data.stooq.model.Result
 import com.example.stocksignal.data.stooq.network.StooqRequestBlocker
 import com.example.stocksignal.domain.model.AlertSettings
@@ -70,7 +73,8 @@ class WatchlistViewModel @Inject constructor(
                 signal = market?.signal,
                 price = market?.price,
                 percentChange = market?.percentChange,
-                updatedAt = market?.updatedAt
+                updatedAt = market?.updatedAt,
+                unusualMove = market?.unusualMove
             )
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -156,7 +160,7 @@ class WatchlistViewModel @Inject constructor(
             if (existing == null) {
                 when (val cached = stockRepository.getFreshCachedSeries(symbol, ChartRange.ONE_DAY)) {
                     is Result.Success -> {
-                        updateMarketData(symbol, cached.data, emptyList(), ChartRange.ONE_DAY)
+                        updateMarketData(symbol, cached.data, null, ChartRange.ONE_DAY)
                         usedCached = true
                     }
                     is Result.Error -> {
@@ -172,7 +176,7 @@ class WatchlistViewModel @Inject constructor(
                     // fall back to daily data which will have more history
                     if (result.data.size < MIN_CANDLES_FOR_SIGNAL) {
                         Log.d(TAG, "Insufficient intraday candles for $symbol (${result.data.size}), falling back to daily")
-                        when (val fallback = stockRepository.getDailySeriesFallback(symbol, ChartRange.SIX_MONTH)) {
+                        when (val fallback = stockRepository.getDailyHistory(symbol)) {
                             is Result.Success -> updateMarketData(symbol, result.data, fallback.data, ChartRange.ONE_DAY)
                             is Result.Error -> {
                                 Log.w(TAG, "Daily fallback failed for $symbol, using limited intraday data")
@@ -180,12 +184,12 @@ class WatchlistViewModel @Inject constructor(
                             }
                         }
                     } else {
-                        updateMarketData(symbol, result.data, emptyList(), ChartRange.ONE_DAY)
+                        updateMarketData(symbol, result.data, null, ChartRange.ONE_DAY)
                     }
                 }
                 is Result.Error -> {
                     Log.w(TAG, "Error fetching market data for $symbol: ${result.message}")
-                    when (val fallback = stockRepository.getDailySeriesFallback(symbol, ChartRange.SIX_MONTH)) {
+                    when (val fallback = stockRepository.getDailyHistory(symbol)) {
                         is Result.Success -> updateMarketData(symbol, emptyList(), fallback.data, ChartRange.ONE_DAY)
                         is Result.Error -> {
                             Log.e(TAG, "Fallback also failed for $symbol", fallback.exception)
@@ -198,12 +202,20 @@ class WatchlistViewModel @Inject constructor(
         }
     }
 
+    /**
+     * [dailyHistory] is the stock's five years of daily bars (the 24-hour cache the stock detail screen
+     * shares), or null when not fetched yet; an empty list means it couldn't be had. It gives the band behind
+     * the unusual-move chip, the Weeks/Months/Years scoring bars (answer 11A), and, cut to its last 6 months,
+     * the card's chart and bars when today's intraday series is too short.
+     */
     private suspend fun updateMarketData(
-        symbol: String, 
-        intradaySeries: List<PriceCandle>, 
-        dailySeries: List<PriceCandle>,
+        symbol: String,
+        intradaySeries: List<PriceCandle>,
+        dailyHistory: List<PriceCandle>?,
         range: ChartRange
     ) {
+        val history = dailyHistory ?: dailyHistoryOrEmpty(symbol)
+        val dailySeries = ScoringBars.lastMonths(history, FALLBACK_MONTHS)
         // Use intraday for display (price, chart) if available, otherwise daily
         val displaySeries = intradaySeries.ifEmpty { dailySeries }
         if (displaySeries.isEmpty()) return
@@ -215,14 +227,23 @@ class WatchlistViewModel @Inject constructor(
             intradaySeries.ifEmpty { dailySeries }
         }
         
-        Log.d(TAG, "$symbol: display=${displaySeries.size}, signal=${signalSeries.size} candles")
+        // Weeks, Months and Years score daily bars whatever the card shows (answer 11A).
+        val holdingPeriod = settingsRepository.settingsFlow.first().holdingPeriod
+        val scoringSeries = if (ScoringBars.usesDailyBars(holdingPeriod)) {
+            ScoringBars.select(holdingPeriod, signalSeries, history)
+        } else {
+            signalSeries
+        }
+        val scoringRange = if (scoringSeries === signalSeries) range else ScoringBars.scoringRange(holdingPeriod, range)
+
+        Log.d(TAG, "$symbol: display=${displaySeries.size}, signal=${scoringSeries.size} candles")
         val overview = when (val overviewResult = stockRepository.getStockOverview(symbol)) {
             is Result.Success -> overviewResult.data
             is Result.Error -> null
         }
         // Use skipAiGeneration=true to avoid blocking on LLM generation
         // Watchlist will use cached AI scores or rule-based fallback for fast loading
-        val signal = signalsRepository.computeSignal(symbol, signalSeries, range, overview, skipAiGeneration = false)
+        val signal = signalsRepository.computeSignal(symbol, scoringSeries, scoringRange, overview, skipAiGeneration = false)
         
         val price = displaySeries.lastOrNull()?.close
         val prev = displaySeries.getOrNull(displaySeries.lastIndex - 1)
@@ -233,15 +254,21 @@ class WatchlistViewModel @Inject constructor(
                 ((price - displaySeries.last().open) / displaySeries.last().open) * 100.0
             else -> null
         }
+        val latest = listOfNotNull(displaySeries.lastOrNull(), history.lastOrNull()).maxByOrNull { it.time }
         val updated = WatchlistMarketData(
             series = displaySeries,
             signal = signal,
             price = price,
             percentChange = percentChange,
-            updatedAt = LocalDateTime.now()
+            updatedAt = LocalDateTime.now(),
+            unusualMove = RangeBandCalculator.latestUnusualMove(history, latest)
         )
         marketData.update { current -> current + (symbol to updated) }
     }
+
+    /** Five years of daily bars from the 24-hour cache (at most one request per stock per day), or none. */
+    private suspend fun dailyHistoryOrEmpty(symbol: String): List<PriceCandle> =
+        (stockRepository.getDailyHistory(symbol) as? Result.Success)?.data.orEmpty()
 
     private fun isStale(data: WatchlistMarketData): Boolean {
         return Duration.between(data.updatedAt, LocalDateTime.now()) > Duration.ofMinutes(10)
@@ -250,6 +277,7 @@ class WatchlistViewModel @Inject constructor(
     companion object {
         private const val TAG = "WatchlistViewModel"
         private const val MIN_CANDLES_FOR_SIGNAL = 20
+        private const val FALLBACK_MONTHS = 6L
     }
 }
 
@@ -260,7 +288,8 @@ data class WatchlistCardState(
     val price: Double?,
     val percentChange: Double?,
     val updatedAt: LocalDateTime?,
-    val aiGenerationState: AiGenerationState = AiGenerationState.IDLE
+    val aiGenerationState: AiGenerationState = AiGenerationState.IDLE,
+    val unusualMove: UnusualMove? = null
 )
 
 private data class WatchlistMarketData(
@@ -268,7 +297,8 @@ private data class WatchlistMarketData(
     val signal: SignalResult?,
     val price: Double?,
     val percentChange: Double?,
-    val updatedAt: LocalDateTime
+    val updatedAt: LocalDateTime,
+    val unusualMove: UnusualMove? = null
 )
 
 private fun WatchlistItemEntity.toDomain(): WatchlistItem {

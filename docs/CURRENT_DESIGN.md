@@ -316,45 +316,116 @@ flowchart TD
     IC --> RSI[RSI period 9-14]
     IC --> MACD_C[MACD fast/slow/signal]
     IC --> SMA[SMA short + long]
-    IC --> BOLL[Bollinger Bands 20-period]
+    IC --> BOLL[Bollinger Bands period 10-20]
     IC --> ATR[ATR period 7-20]
     IC --> VOLZ[Volume Z-Score window 10-50]
     IC --> RETZ[Rolling Return Z-Score window 10-50]
 
-    RSI & MACD_C & SMA & BOLL & ATR & VOLZ & RETZ --> RBM[RuleBasedSignalModel 7 independent metrics]
+    RSI & MACD_C & SMA & BOLL & ATR & VOLZ & RETZ --> RBM[RuleBasedSignalModel 7 rules]
 
     RBM --> M1["MA Crossover +/-60 max"]
     RBM --> M2["RSI +/-40 max"]
-    RBM --> M3["MACD Histogram +/-30 max"]
-    RBM --> M4["Bollinger Breakout +/-30 max"]
+    RBM --> M3["MACD +/-30 max (flipped on daily bars)"]
+    RBM --> M4["Bollinger +/-30 max (flipped on daily bars)"]
     RBM --> M5["Volume Momentum +/-40 max"]
-    RBM --> M6["Breakout 20d +/-35 max"]
-    RBM --> M7["Return Z-Score +/-60 max"]
+    RBM --> M6["Breakout 20 bars +/-35 max"]
+    RBM --> M7["Big move +/-60 max (daily bars: against the band, faded)"]
 
-    M1 & M2 & M3 & M4 & M5 & M6 & M7 --> AVG["Average all metric scores each clamped to -100..100"]
+    M1 & M2 & M3 & M4 & M5 & M6 & M7 --> FIRED["Reasons: only the rules that fired, with their impacts"]
 
-    AVG --> VS{Volatility scaling ATR-based}
-    VS --> SCORE["Final Score -100 to +100"]
-
-    SCORE --> SE[SignalEngine]
-    SE --> CONF["Confidence 0-100"]
-
+    FIRED --> SE[SignalEngine]
+    SE --> SCORE["Score: most common impact rounded to 5 if one value occurs at least twice, else the rounded average; -100..100; a Sell (<= -30) with fewer than 3 rules below zero is held at -29"]
+    SE --> CONF["Confidence 0-100: 50% score size, 40% agreement, 10% calm (band's 1-day width on daily bars, ATR on 10-minute bars)"]
     SE --> REASONS["Top 3 reasons by impact magnitude"]
 
-    SE --> RESULT["SignalResult score confidence reasons modelScores"]
+    SCORE & CONF & REASONS --> RESULT["SignalResult score confidence reasons modelScores"]
 ```
+
+- **Only fired rules count.** `SignalEngine` builds the score from the model's reasons, so a rule that
+  didn't fire is left out (not averaged in as zero), and the model's ATR "volatility scale" never reaches
+  the score. The return z-score rule fires on nearly every bar, so it drives most scores.
+- **A Sell needs 3 of the 7 rules** (2026-12-15, the owner's answer 29B, every holding period). If the score
+  is in the Sell range (≤ −30) but fewer than 3 rules score below zero, `SignalEngine.combine` holds it at −29,
+  the edge of Hold (`MIN_SELL_AGREEMENT`, `holdBackSell`), and sets `SignalResult.sellHeldBack`; the detail
+  price card then says "Sell held back: only N of the 7 rules point to Sell, and a Sell needs 3." Avg and Mode
+  keep the unadjusted values. Every tier is computed from the score, so badges, sorting, filters, history,
+  snapshots, alerts and the feed all see the held value. Why: before the filter, 78% of Sell days had a single
+  rule pointing to Sell (92.5% of those the faded big-move rule after a big up day, firing alone). In the forecast
+  lab (`PREREGISTRATION.md` §6) the filter cut Sells from 5.27 to 0.50 per stock per year on 598 stocks never
+  used before and, followed a day late, beat the unfiltered rating by +0.93% a year [+0.37, +1.72] while staying
+  level with simply holding (+0.05% [−0.05, +0.15]). It was tested on daily bars only.
+- **MACD and Bollinger read the other way on daily bars** (2026-12-15). Above-signal-and-rising MACD and
+  a close above the upper band count toward Sell; below-and-falling MACD and a close below the lower band
+  count toward Buy, with reasons that say so ("In 20 years of daily data this was followed by…"). Daily
+  bars are detected from the candles (median gap ≥ 12 hours), so the 6M/1Y/5Y charts and the 6M daily
+  fallback use the flipped reading and 10-minute bars keep the textbook one. RSI and the other rules are
+  unchanged. **The big-move rule also reads the other way on daily bars** (2026-12-15, the owner's answer 28):
+  it measures today's log return against the stock's usual daily size from `RangeBandCalculator` (EWMA on
+  6M of daily bars, GARCH from about a year) and a big up day counts toward Sell, a big down day toward Buy
+  (reason id `unusual_move_fade`; with under 61 daily closes it falls back to the rolling z-score, still
+  faded). In the forecast lab's pre-registered round 3 (598 stocks never used before) this beat the textbook
+  rule by +0.7% a year [+0.1, +1.5] when followed stock by stock; it still trailed simply holding by 0.2% a
+  year. That gain, and the MACD/Bollinger flips' gain, held only when trading at the very close that produced
+  the rating: traded a day later, this version vs the original app was −0.25% a year [−1.21, +0.63], and every
+  version trailed holding by 0.7–1.0% a year (lab `scripts/fade_timing_check.py`, 4,674 stocks). Since 11A, Weeks, Months and Years always score daily bars (§6.2), so these readings apply on every
+  screen; only the Hours and Days holding periods, which score 10-minute bars, keep the textbook reading.
+  Evidence: `~/AndroidStudioProjects/forecast-lab/REPORT.md` §3 — on 22 US tickers over
+  2005–2026, Bollinger and MACD "bullish" days were followed by weaker 3-month returns than their
+  "bearish" days (Bollinger −2.2%, MACD −0.7%), and on 554 random US stocks the fitted weights flipped
+  both. The same tests found that no version of the score, this one included, beat simply holding the
+  stocks when followed stock by stock.
+
+### 6.1a — Likely-Range Band and Unusual-Move Flag
+
+`RangeBandCalculator` (`domain/signal/RangeBand.kt`, pure Kotlin) turns up to 5 years of daily closes into
+the stock's likely price range over the holding period (10th to 90th percentile, "8 in 10 chance", no
+drift, centred on the latest price) and flags unusual moves:
+
+| Input | Method |
+|-------|--------|
+| ≥ 250 daily returns (about a year) | Shared-parameter GARCH(1,1), α 0.088, β 0.887, reverting to the stock's own variance over its last ≤ 1,260 returns |
+| 60–249 returns | RiskMetrics EWMA, λ 0.94, seeded with the first 60 returns' variance |
+| < 60 returns | No band |
+
+- **Horizon by holding period:** Hours/Days 5 trading days ("1 week"), Weeks 21, Months and Years 63.
+- **Unusual move:** the latest price's move from the previous daily close, against the band's forecast
+  of that day's size; flagged at ≥ 3× (about 3 times per stock per year in the lab).
+- **Where it shows:** the stock detail screen — a "Likely range in 3 months: $X – $Y" line and the
+  unusual-move chip on the price card, and a shaded cone on the 6M/1Y/5Y charts — and the same chip on
+  watchlist cards (2026-12-15). Both read the same 5-year daily history, so they always agree.
+- **Confidence (answer 10B):** the 10% "calm" part of the rule confidence uses half the width of the next
+  day's band, as a fraction of the price, instead of ATR, whenever the score uses daily bars; 10-minute bars
+  and daily histories under 61 closes keep ATR.
+- **Data:** `StockRepository.getDailyHistory()` reads the 5Y daily series through the 5Y chart cache
+  (24 h TTL), so it adds at most one request per stock per day and never stores a signal event.
+- **Validation:** the lab's Python copy (`forecast-lab/scripts/app_band_reference.py`) produces the golden
+  values in `RangeBandCalculatorTest`; with this exact method the 80% band held 84% of outcomes at 1 week,
+  3 weeks and 3 months on 22 US tickers over 2005–2026 (worst year 2008).
 
 ### 6.2 — Holding Period Adaptation
 
 The `IndicatorConfig` adapts all indicator windows based on the user's `HoldingPeriod`:
 
-| Period | SMA Short/Long | RSI | MACD (f/s/sig) | ATR | Vol Z | Return Z |
-|--------|---------------|-----|----------------|-----|-------|----------|
-| HOURS | 5 / 10 | 9 | 5/13/5 | 7 | 10 | 10 |
-| DAYS | 10 / 20 | 14 | 8/17/5 | 10 | 15 | 15 |
-| WEEKS | 20 / 50 | 14 | 12/26/9 | 14 | 20 | 20 |
-| MONTHS | 50 / 100 | 14 | 12/26/9 | 14 | 30 | 30 |
-| YEARS | 50 / 200 | 14 | 12/26/9 | 20 | 50 | 50 |
+| Period | SMA Short/Long | RSI | MACD (f/s/sig) | Bollinger (period, sd) | ATR | Vol Z | Return Z |
+|--------|---------------|-----|----------------|------------------------|-----|-------|----------|
+| HOURS | 5 / 10 | 9 | 5/13/5 | 10, 2.0 | 7 | 10 | 10 |
+| DAYS | 5 / 20 | 11 | 8/17/7 | 15, 2.0 | 10 | 15 | 15 |
+| WEEKS | 20 / 50 | 14 | 12/26/9 | 20, 2.0 | 14 | 20 | 20 |
+| MONTHS | 50 / 100 | 14 | 12/26/9 | 20, 2.0 | 14 | 30 | 30 |
+| YEARS | 50 / 200 | 14 | 12/26/9 | 20, 2.5 | 20 | 50 | 50 |
+
+**Which bars are scored (`ScoringBars`, the owner's answer 11A, 2026-12-15).** Hours and Days score the
+intraday series of the chart or watchlist (10-minute bars, 6M daily fallback when there are under 20).
+Weeks, Months and Years always score daily bars, whatever chart is on screen: the last 6 months for Weeks
+and Months, the last 5 years for Years (`IndicatorConfig.useIntradayData()` decides). The daily bars come
+from the 24-hour caches: the stock detail screen uses the 5-year history it loads for the band; watchlist
+cards use their 5-year daily history cut to the window (one request per stock per day, which also feeds
+their unusual-move chip; its last 6 months stand in when today's intraday series is short); background alerts, mover alerts and the score
+attached to indicator alerts reuse the fetched series when it already covers the window and otherwise
+fetch the daily series once (at most one extra request per stock per day). Until daily bars are
+available, or if they fail to load, the chart's own bars are scored as before. The detail screen labels
+the score with the scored window ("Signal for 6M"). The holding period still sets the default chart range
+(Weeks → 1M, Months → 6M, Years → 5Y). `breakoutWindow` is defined but the breakout rule always uses 20 bars.
 
 ### 6.3 — Signal Tier Mapping
 
@@ -412,6 +483,11 @@ flowchart TD
 
     MERGE --> RESULT["SignalResult with aiScore aiConfidence aiSummary aiReasons"]
 ```
+
+**What the AI score changes (2026-12-15):** nothing on the badge. `SignalResult.displayScore` and
+`NotificationEvent.displayScore` are the rule-based score, so the badge, tier, watchlist sorting and
+alerts follow the rules; Gemma's score, when there is one, appears only in its own "AI Score / AI
+Confidence" row and the AI reasoning text.
 
 **AI Response Schema:**
 ```json
@@ -548,7 +624,7 @@ stateDiagram-v2
 | **Daily cap** | THREE_PER_DAY: max 3, ONE_PER_DAY: max 1, ONE_PER_WEEK: max 1 per week. Counter resets at midnight local time. |
 | **Quiet hours** | Per-item override (`quietHoursStart/End`) falls back to global setting. Handles midnight wrap-around. |
 | **Signal cooldown** | Same (ticker, tier) pair suppressed for 24 hours. |
-| **Stale data** | Signals based on data older than 10 minutes are not posted as notifications. |
+| **Stale data** | Background checks skip a stock whose last candle is more than 7 days old (`NotificationWindowRunner.STALE_THRESHOLD`); there is no 10-minute data-age check. |
 | **Duplicate run** | `WindowRunService` checks for run within last 60 seconds; skips if found. |
 
 ### 9.3 — Notification State Persistence
@@ -1098,7 +1174,7 @@ This amplification bypassed every earlier safeguard (`BatchErrorTracker`, `fetch
 | **Background Scheduling** | WorkManager for periodic background fetches | **AlarmManager + `WindowRunService` + WorkManager workers**, with receiver-side cache-only pre-notify bookkeeping and a dedicated background Stooq FIFO |
 | **AI Scoring** | Not in initial spec | **Gemma3-1B-IT local LLM** with prompt engineering, 10-min cache, memory-aware prompt sizing |
 | **Onboarding** | Permission + disclaimers | **LLM download flow** (584MB) + holding period selection |
-| **Signal Model** | Unspecified algorithm | **7-metric rule-based model** with volatility scaling + optional AI enrichment |
+| **Signal Model** | Unspecified algorithm | **7-rule model** (only fired rules count; MACD and Bollinger flipped on daily bars since 2026-12-15) + **likely-range band** and **unusual-move flag** on the detail screen (flag also on watchlist cards); Gemma's AI score shown separately, no longer replacing the badge |
 | **Holding Period** | Not in initial spec | **Adaptive indicator windows** (HOURS→YEARS) affecting all technical analysis |
 | **Premarket Data** | Not in initial spec | **Premarket quote sampling** (5 samples, 10-min intervals before market open) |
 | **Intraday Accumulation** | Not in initial spec | **1-year passive accumulation** of 10-min candles with CSV export |
@@ -1176,6 +1252,8 @@ Based on comparison with the initial design document:
 | `IndicatorCalculator` | Object | Technical analysis: RSI, MACD, SMA, Bollinger, ATR, Z-scores |
 | `IndicatorConfig` | Data class | Adaptive indicator windows per HoldingPeriod |
 | `IndicatorAlertEvaluator` | Object | Monitors 8 metrics for threshold crossovers |
+| `RangeBandCalculator` | Object (RangeBand.kt) | Likely-range band (shared GARCH, EWMA fallback) and unusual-move flag from daily closes |
+| `ScoringBars` | Object | Which bars the score uses: intraday for Hours/Days, the daily window for Weeks/Months/Years |
 | `IntradayDataExporter` | @Singleton | CSV export of accumulated 10-min candles |
 
 ### 19.3 — Data Layer (`data/`)

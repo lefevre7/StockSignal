@@ -22,6 +22,7 @@ import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
 import kotlinx.coroutines.test.runTest
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -224,6 +225,34 @@ class StockRepositoryTest {
         coEvery { stooqRepository.getIntradayData(any(), any(), any(), any()) } returns
             Result.Success(mapOf(symbol to mapOf(dt to aIntradayData(dt))))
         repo.getSeries(symbol, ChartRange.ONE_DAY, eventType = null)
+        coVerify(exactly = 0) { signalsRepository.evaluateAndStoreSignal(any(), any(), any(), any(), any()) }
+    }
+
+    // ============== getDailyHistory ==============
+
+    @Test
+    fun `getDailyHistory serves the 5Y chart cache without storing a signal`() = runTest {
+        val candles = listOf(aCandle(LocalDateTime.now().minusDays(2)), aCandle(LocalDateTime.now().minusDays(1)))
+        coEvery { cacheRepository.getCache(symbol, ChartRange.FIVE_YEAR.label) } returns freshCache(
+            seriesJson = PriceCandleJson.toJson(candles)
+        )
+        val result = repo.getDailyHistory(symbol)
+        assertTrue(result is Result.Success)
+        assertEquals(2, (result as Result.Success).data.size)
+        coVerify(exactly = 0) { stooqRepository.getData(any(), any(), any()) }
+        coVerify(exactly = 0) { signalsRepository.evaluateAndStoreSignal(any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `getDailyHistory force refresh fetches five years of daily bars`() = runTest {
+        coEvery { cacheRepository.getCache(any(), any()) } returns freshCache()
+        coEvery { stooqRepository.getData(any(), any(), any()) } returns
+            Result.Success(mapOf(symbol to mapOf(LocalDate.now().minusDays(1) to aStockData())))
+        val result = repo.getDailyHistory(symbol, forceRefresh = true)
+        assertTrue(result is Result.Success)
+        coVerify {
+            stooqRepository.getData(listOf(symbol), match { it.isBefore(LocalDate.now().minusYears(4)) }, any())
+        }
         coVerify(exactly = 0) { signalsRepository.evaluateAndStoreSignal(any(), any(), any(), any(), any()) }
     }
 

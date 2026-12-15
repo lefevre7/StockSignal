@@ -3,7 +3,9 @@ package com.example.stocksignal.domain.signal
 import com.example.stocksignal.domain.model.ChartRange
 import com.example.stocksignal.domain.model.PriceCandle
 import com.example.stocksignal.domain.model.SignalReason
+import java.time.Duration
 import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -114,6 +116,11 @@ object RuleBasedSignalModel {
             metricScores["rsi"] = scaledRsiScore
         }
 
+        // On daily bars MACD and Bollinger count the other way round: in 20 years of daily data (forecast
+        // lab, REPORT.md §3) their "bullish" readings were followed by weaker returns than their "bearish"
+        // ones. Intraday bars were never tested, so they keep the textbook reading.
+        val flipOnDailyBars = isDailyBars(candles)
+
         if (macd != null && macd.prevHistogram != null) {
             val macdDiff = macd.macd - macd.signal
             val momentumUp = macd.histogram > macd.prevHistogram
@@ -121,27 +128,55 @@ object RuleBasedSignalModel {
             val magnitude = min(30.0, abs(macdDiff / lastClose) * 1000 + 5)
             var macdScore = 0.0
             if (macdDiff > 0 && momentumUp) {
-                macdScore = magnitude
-                reasons.add(
-                    reason(
-                        id = "macd_bull",
-                        title = "MACD bullish cross",
-                        explanation = "MACD is above its signal line and momentum is rising.",
-                        impact = macdScore,
-                        model = "macd"
+                if (flipOnDailyBars) {
+                    macdScore = -magnitude
+                    reasons.add(
+                        reason(
+                            id = "macd_rising_fade",
+                            title = "MACD rising",
+                            explanation = "MACD is above its signal line and rising. In 20 years of daily data " +
+                                "this was followed by slightly weaker returns, so it counts toward Sell.",
+                            impact = macdScore,
+                            model = "macd"
+                        )
                     )
-                )
+                } else {
+                    macdScore = magnitude
+                    reasons.add(
+                        reason(
+                            id = "macd_bull",
+                            title = "MACD bullish cross",
+                            explanation = "MACD is above its signal line and momentum is rising.",
+                            impact = macdScore,
+                            model = "macd"
+                        )
+                    )
+                }
             } else if (macdDiff < 0 && momentumDown) {
-                macdScore = -magnitude
-                reasons.add(
-                    reason(
-                        id = "macd_bear",
-                        title = "MACD bearish cross",
-                        explanation = "MACD is below its signal line and momentum is falling.",
-                        impact = macdScore,
-                        model = "macd"
+                if (flipOnDailyBars) {
+                    macdScore = magnitude
+                    reasons.add(
+                        reason(
+                            id = "macd_falling_rebound",
+                            title = "MACD falling",
+                            explanation = "MACD is below its signal line and falling. In 20 years of daily data " +
+                                "this was followed by slightly stronger returns, so it counts toward Buy.",
+                            impact = macdScore,
+                            model = "macd"
+                        )
                     )
-                )
+                } else {
+                    macdScore = -magnitude
+                    reasons.add(
+                        reason(
+                            id = "macd_bear",
+                            title = "MACD bearish cross",
+                            explanation = "MACD is below its signal line and momentum is falling.",
+                            impact = macdScore,
+                            model = "macd"
+                        )
+                    )
+                }
             }
             val scaledMacdScore = (macdScore * volatilityScale).roundToInt().coerceIn(-100, 100)
             metricScores["macd"] = scaledMacdScore
@@ -149,28 +184,57 @@ object RuleBasedSignalModel {
 
         if (bollinger != null) {
             var bbScore = 0.0
+            val bbStrength = min(30.0, 15.0 + volumeBoost(volumeZ))
             if (lastClose > bollinger.upper) {
-                bbScore = min(30.0, 15.0 + volumeBoost(volumeZ))
-                reasons.add(
-                    reason(
-                        id = "bb_breakout_up",
-                        title = "Bollinger band breakout",
-                        explanation = "Price closed above the upper band, showing momentum.",
-                        impact = bbScore,
-                        model = "bb"
+                if (flipOnDailyBars) {
+                    bbScore = -bbStrength
+                    reasons.add(
+                        reason(
+                            id = "bb_above_upper_fade",
+                            title = "Closed above upper Bollinger band",
+                            explanation = "Price closed above the upper band. In 20 years of daily data this " +
+                                "was followed by weaker returns, so it counts toward Sell.",
+                            impact = bbScore,
+                            model = "bb"
+                        )
                     )
-                )
+                } else {
+                    bbScore = bbStrength
+                    reasons.add(
+                        reason(
+                            id = "bb_breakout_up",
+                            title = "Bollinger band breakout",
+                            explanation = "Price closed above the upper band, showing momentum.",
+                            impact = bbScore,
+                            model = "bb"
+                        )
+                    )
+                }
             } else if (lastClose < bollinger.lower) {
-                bbScore = -min(30.0, 15.0 + volumeBoost(volumeZ))
-                reasons.add(
-                    reason(
-                        id = "bb_breakout_down",
-                        title = "Bollinger band breakdown",
-                        explanation = "Price closed below the lower band, showing weakness.",
-                        impact = bbScore,
-                        model = "bb"
+                if (flipOnDailyBars) {
+                    bbScore = bbStrength
+                    reasons.add(
+                        reason(
+                            id = "bb_below_lower_rebound",
+                            title = "Closed below lower Bollinger band",
+                            explanation = "Price closed below the lower band. In 20 years of daily data this " +
+                                "was followed by stronger returns, so it counts toward Buy.",
+                            impact = bbScore,
+                            model = "bb"
+                        )
                     )
-                )
+                } else {
+                    bbScore = -bbStrength
+                    reasons.add(
+                        reason(
+                            id = "bb_breakout_down",
+                            title = "Bollinger band breakdown",
+                            explanation = "Price closed below the lower band, showing weakness.",
+                            impact = bbScore,
+                            model = "bb"
+                        )
+                    )
+                }
             }
             val scaledBbScore = (bbScore * volatilityScale).roundToInt().coerceIn(-100, 100)
             metricScores["bb"] = scaledBbScore
@@ -225,14 +289,36 @@ object RuleBasedSignalModel {
             metricScores["breakout"] = scaledBreakoutScore
         }
 
-        // Add rolling return z-score metric
+        // Big-move rule. On daily bars it measures today's move against the stock's usual daily size from
+        // the likely-range band and counts the other way round: in the forecast lab's round 3
+        // (PREREGISTRATION.md §4, 598 stocks never used before) this beat the textbook version by 0.7% a
+        // year when followed stock by stock. Without enough daily history for a band it falls back to the
+        // rolling z-score, still faded. Intraday bars keep the textbook reading.
         val returnWindow = config.rollingReturnZScoreWindow
-        if (candles.size >= returnWindow + 1) {
-            val returnZScore = IndicatorCalculator.rollingReturnZScore(closes, returnWindow)
-            if (returnZScore != null) {
-                val rawZScore = (returnZScore * 20.0).coerceIn(-60.0, 60.0)
-                val zScoreImpact = rawZScore
-                reasons.add(
+        val bandSigma = if (flipOnDailyBars) RangeBandCalculator.compute(closes, horizonDays = 1)?.lastDaySigma else null
+        val bandMultiple = if (bandSigma != null && bandSigma > 0.0 && prevClose > 0.0) ln(lastClose / prevClose) / bandSigma else null
+        val returnZScore = bandMultiple
+            ?: if (candles.size >= returnWindow + 1) IndicatorCalculator.rollingReturnZScore(closes, returnWindow) else null
+        if (returnZScore != null) {
+            val rawZScore = (returnZScore * 20.0).coerceIn(-60.0, 60.0)
+            val zScoreImpact = if (flipOnDailyBars) -rawZScore else rawZScore
+            reasons.add(
+                if (flipOnDailyBars) {
+                    reason(
+                        id = "unusual_move_fade",
+                        title = "Today's move vs its usual size",
+                        explanation = (
+                            if (bandMultiple != null) {
+                                "Today's move was ${"%.1f".format(abs(returnZScore))}× this stock's usual daily size. "
+                            } else {
+                                "Today's return was ${"%.1f".format(abs(returnZScore))} standard deviations from recent returns. "
+                            }
+                            ) + "In 20 years of daily data big moves were followed by slight pullbacks, so up moves " +
+                            "count toward Sell and down moves toward Buy.",
+                        impact = zScoreImpact,
+                        model = "zscore"
+                    )
+                } else {
                     reason(
                         id = "rolling_return_zscore",
                         title = "Rolling return anomaly",
@@ -240,10 +326,10 @@ object RuleBasedSignalModel {
                         impact = zScoreImpact,
                         model = "zscore"
                     )
-                )
-                val scaledZScore = (zScoreImpact * volatilityScale).roundToInt().coerceIn(-100, 100)
-                metricScores["zscore"] = scaledZScore
-            }
+                }
+            )
+            val scaledZScore = (zScoreImpact * volatilityScale).roundToInt().coerceIn(-100, 100)
+            metricScores["zscore"] = scaledZScore
         }
 
         if (metricScores.isEmpty()) return null
@@ -264,6 +350,16 @@ object RuleBasedSignalModel {
             ChartRange.FIVE_DAY, ChartRange.ONE_MONTH -> 20 to 50
             ChartRange.SIX_MONTH, ChartRange.ONE_YEAR, ChartRange.FIVE_YEAR -> 50 to 200
         }
+    }
+
+    /** Gaps between candles of at least this many minutes (median) mean daily or longer bars. */
+    internal const val DAILY_GAP_MINUTES = 12 * 60L
+
+    /** True when the candles are daily or longer bars: the median gap between them is at least 12 hours. */
+    internal fun isDailyBars(candles: List<PriceCandle>): Boolean {
+        if (candles.size < 2) return false
+        val gaps = candles.zipWithNext { a, b -> Duration.between(a.time, b.time).toMinutes() }.sorted()
+        return gaps[gaps.size / 2] >= DAILY_GAP_MINUTES
     }
 
     private fun volumeBoost(volumeZ: Double?): Double {

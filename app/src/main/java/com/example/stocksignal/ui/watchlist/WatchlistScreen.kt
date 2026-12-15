@@ -68,6 +68,7 @@ import com.example.stocksignal.ui.components.SignalChip
 import com.example.stocksignal.ui.components.SignalScoreRow
 import com.example.stocksignal.ui.components.StockCard
 import com.example.stocksignal.ui.components.TagChip
+import com.example.stocksignal.ui.components.UnusualMoveChip
 import com.example.stocksignal.ui.components.signalColors
 import com.example.stocksignal.ui.theme.StockSignalDimens
 import java.time.Duration
@@ -512,6 +513,10 @@ private fun WatchlistCard(
                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                 color = changeColor
             )
+        }
+        item.unusualMove?.let { move ->
+            Spacer(modifier = Modifier.height(6.dp))
+            UnusualMoveChip(move = move, modifier = Modifier.testTag("watchlist_unusual_move_${item.item.symbol}"))
         }
 
         Spacer(modifier = Modifier.height(12.dp))

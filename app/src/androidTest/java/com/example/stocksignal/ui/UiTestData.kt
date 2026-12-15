@@ -27,6 +27,8 @@ import com.example.stocksignal.domain.model.SignalSnapshot
 import com.example.stocksignal.domain.model.StockNewsItem
 import com.example.stocksignal.domain.model.TechnicalIndicators
 import com.example.stocksignal.domain.model.WatchlistItem
+import com.example.stocksignal.domain.signal.RangeBandCalculator
+import com.example.stocksignal.domain.signal.UnusualMove
 import com.example.stocksignal.ui.model.AiGenerationState
 import com.example.stocksignal.ui.stockdetail.StockDetailUiState
 import com.example.stocksignal.ui.stockdetail.TranslationPromptType
@@ -306,6 +308,8 @@ internal fun sampleStockDetailUiState(
         range = ChartRange.ONE_DAY,
         series = samplePriceCandles(12),
         signal = sampleSignalResult(),
+        band = sampleRangeBand(),
+        unusualMove = UnusualMove(changePercent = 7.8, multiple = 3.4, usualPercent = 2.3),
         indicators = TechnicalIndicators(
             rsi14 = 54.2,
             macd = 1.6,
@@ -368,3 +372,11 @@ internal fun sampleStockDetailUiState(
         aiGenerationState = AiGenerationState.QUEUED
     )
 }
+
+/** A 3-month likely-range band from a smooth year and a half of daily closes. */
+internal fun sampleRangeBand() = requireNotNull(
+    RangeBandCalculator.compute(
+        dailyCloses = List(400) { i -> 180.0 * kotlin.math.exp(0.01 * kotlin.math.sin(i * 0.7) + 0.0004 * i) },
+        horizonDays = 63
+    )
+)

@@ -12,9 +12,9 @@ Purpose: Architecture and workflow reference for contributors.
 - DI: Hilt modules provide repositories, DAOs, and network clients.
 - Data: Room (v7, 9 entities) caches for market data + DataStore for settings + DataStore for diagnostics.
 - Networking: Retrofit Stooq API + HTML/CSV/JS parsers + OkHttp interceptor chain (rate limiting, blocking, browser spoofing).
-- Signals: 7-metric rule-based scoring engine (IndicatorCalculator → RuleBasedSignalModel → SignalEngine) with optional on-device AI enrichment (Gemma3-1B-IT via LiteRT).
+- Signals: 7-rule scoring engine (IndicatorCalculator → RuleBasedSignalModel → SignalEngine); MACD and Bollinger count the other way on daily bars. A Sell or Strong Sell needs at least 3 of the 7 rules pointing to Sell (otherwise Hold, −29). The badge always shows the rule score; Gemma3-1B-IT (LiteRT) adds a separate AI Score and reasoning. `RangeBandCalculator` adds a likely-range band (shared GARCH, EWMA fallback) and an unusual-move flag on the stock detail screen and watchlist cards; on daily bars the confidence's calm part uses the band's 1-day width instead of ATR. See "Signal Changes (2026-12-15)" below.
 - Charts: Vico (Compose) for sparkline and detail charts.
-- Notifications: AlarmManager-scheduled windows → `NotificationAlarmReceiver` (cache-only pre-notify bookkeeping, blocked/weekend skips) → `WindowRunService` / WorkManager workers → `BackgroundStooqExecutionGate` FIFO → signal evaluation → `NotificationQueueProcessor` (caps, quiet hours, active-notification blocking) → `NotificationPublisher` → Android system notifications. Stale signals (>10 min data age) and cooldown duplicates (same ticker+tier within 24h) are suppressed.
+- Notifications: AlarmManager-scheduled windows → `NotificationAlarmReceiver` (cache-only pre-notify bookkeeping, blocked/weekend skips) → `WindowRunService` / WorkManager workers → `BackgroundStooqExecutionGate` FIFO → signal evaluation → `NotificationQueueProcessor` (caps, quiet hours, active-notification blocking) → `NotificationPublisher` → Android system notifications. Series whose last candle is more than 7 days old are skipped (`NotificationWindowRunner.STALE_THRESHOLD`; there is no 10-minute data-age check), and cooldown duplicates (same ticker+tier within 24h) are suppressed.
 - Premarket: 5-sample premarket quote pipeline (bid/ask data, 10-min intervals before market open).
 - Compliance: Daily robots.txt check + request blocking (3-5s gaps, 5-timeout threshold on all Stooq endpoints, 24h blocks) plus blocked/weekend background skip policy. See `docs/CURRENT_DESIGN.md` §14.4-14.5 for the regression analysis and implemented fix.
 - Diagnostics: 100+ counters tracking scheduling, API calls, AI generation, execution gate metrics.
@@ -534,6 +534,71 @@ Fields: ticker~name~exchange~price~percentChange~other
 
 ---
 
+## Signal Changes (2026-12-15)
+
+Branch `feature/range-band-rule-flips`. Evidence and test code live in `~/AndroidStudioProjects/forecast-lab`
+(`REPORT.md` §3, `TESTS.md`); nothing there ships with the app.
+
+- **Likely-range band** (`domain/signal/RangeBand.kt`): 10th–90th percentile of the price over the holding
+  period (Hours/Days 5 trading days, Weeks 21, Months/Years 63), no drift, centred on the latest price.
+  Shared GARCH(1,1) α 0.088 β 0.887 with ≥ 250 daily returns, reverting to the stock's own variance over its
+  last ≤ 1,260 returns; EWMA λ 0.94 with 60–249 returns; no band below 60. Shown on the stock detail screen
+  only: a "Likely range in …" line on the price card and a cone on the 6M/1Y/5Y charts. Data comes from
+  `StockRepository.getDailyHistory()` (the 5Y chart cache, 24 h). In the lab this exact method held 84% of
+  outcomes in its 80% band over 2005–2026 on 22 US tickers.
+- **Unusual-move flag:** the latest price's move against the band's forecast of that day's size, flagged at
+  ≥ 3× (about 3 times per stock per year). A chip on the stock detail screen and on watchlist cards
+  (`ui/components/UnusualMoveChip`, testTags `stock_unusual_move` and `watchlist_unusual_move_<SYMBOL>`). Both
+  read the same 5-year daily history (`getDailyHistory`, 24 h cache) and the same check
+  (`RangeBandCalculator.unusualMove`; the watchlist calls `latestUnusualMove`, whose band sizes don't depend on
+  the horizon), so they always agree. No separate alert: answer 28 put the move into the score.
+- **MACD and Bollinger flipped on daily bars** (`RuleBasedSignalModel`, detected by `isDailyBars`, median gap
+  ≥ 12 h). RSI and the other rules unchanged; 10-minute bars keep the textbook reading. Reason ids for the
+  flipped readings: `macd_rising_fade`, `macd_falling_rebound`, `bb_above_upper_fade`, `bb_below_lower_rebound`.
+  Honest caveat from the lab: this version scored about the same as the old one, and no version of the
+  score beat simply holding the stocks when followed stock by stock.
+- **Big-move rule faded on daily bars** (answer 28, lab round 3): today's move ÷ the band's usual daily size,
+  ×20, capped at ±60, sign reversed (reason id `unusual_move_fade`; rolling z-score fallback with under 61
+  daily closes). +0.7% a year vs the textbook rule when followed stock by stock on 598 fresh stocks, but only
+  when trading at the close that produced the rating; a day later no better than the original app (−0.25% a
+  year [−1.21, +0.63], lab `scripts/fade_timing_check.py`).
+  The unusual-move chip stays on the detail screen beside the badge.
+- **Badge uses the rule score:** `SignalResult.displayScore`/`displayConfidence` and `NotificationEvent`'s are
+  the rule values; Gemma's score shows only in its own AI Score row.
+- **Sell needs 3 of the 7 rules (answer 29B):** `SignalEngine.combine` holds a Sell-range score (≤ −30) at −29
+  (Hold) unless at least `MIN_SELL_AGREEMENT` = 3 rules score below zero (`sellVotes`, `holdBackSell`), on every
+  holding period. Because every tier comes from the score, badges, watchlist sort and filters, history,
+  snapshots, alerts and the feed all agree. `SignalResult.sellHeldBack` marks it; the detail price card shows
+  "Sell held back: only N of the 7 rules point to Sell, and a Sell needs 3." (testTag `stock_sell_held_back`);
+  Avg and Mode keep the unadjusted values. Lab evidence (`forecast-lab/PREREGISTRATION.md` §6): on 598 stocks
+  never used before, followed a day late, +0.93% a year vs the unfiltered rating [+0.37, +1.72], level with
+  holding (+0.05% [−0.05, +0.15]), Sells 5.27 → 0.50 per stock per year. Before the filter, 78% of Sell days had
+  one rule pointing to Sell, and 92.5% of those were the faded big-move rule alone. Tested on daily bars only;
+  the owner chose to apply it to Hours/Days (10-minute bars) too.
+- **Golden tests:** `RangeBandCalculatorTest` compares against `forecast-lab/scripts/app_band_reference.py`
+  (synthetic series in `app/src/test/resources/range_band/`). If the constants or method change, regenerate
+  with `.venv/bin/python -I scripts/app_band_reference.py` in the lab and paste the printed `Golden(...)` lines.
+- **Daily bars for Weeks/Months/Years everywhere (11A):** `ScoringBars` picks the bars to score; the detail
+  screen (from its 5-year history), watchlist cards (their 5-year daily history, cut to the window), background watchlist
+  and mover alerts and indicator-alert scores all score the holding period's daily window, so the flips and
+  the faded big-move rule apply on every screen. Hours/Days keep 10-minute bars. Background runs fetch the
+  daily series only when the fetched series doesn't already cover the window (24-hour cache).
+- **Confidence uses the band (answer 10B: "keep it, with band width in place of ATR"):** the calm part (10%)
+  of `SignalEngine`'s confidence uses `dailyRange` = half the width of the next day's likely range as a fraction
+  of the price (`bandHalfWidth`, from the scoring bars when they are daily: EWMA on 6 months, GARCH on 5 years).
+  10-minute bars (Hours/Days) and daily histories under 61 closes keep ATR(14) ÷ close. The weights are
+  unchanged: 50% score size, 40% agreement, 10% calm (range ÷ 5%, capped at 1); `MetricExplanations.CONFIDENCE`
+  now describes exactly this.
+- **Watchlist daily data:** cards read the 5-year daily history once per stock per day (24-hour cache shared
+  with the detail screen) for the chip and for Weeks/Months/Years scoring; when today's intraday series is
+  under 20 bars, its last 6 months stand in. The watchlist no longer requests the separate 6-month daily
+  series, so Weeks/Months/Years make the same number of requests as before and Hours/Days add one cached
+  daily request per stock per day.
+- **Done:** 10B and the watchlist chip (2026-12-15). The owner's answer 28 replaced the unusual-move-alerts
+  plan (13A): the unusual move lives in the score, so score-based alerts carry it.
+- **Band constants:** fixed. Refitting them every year was 0.4–0.5% better than never refitting over
+  2011–2026 (forecast lab `scripts/refit_test.py`), under the 1% bar set beforehand.
+
 ## Original Open TODOs
 - Stock detail follow action placeholder in `app/src/main/java/com/example/stocksignal/ui/stockdetail/StockDetailScreen.kt`.
 - Intraday API upgrade/backfill note in `app/src/main/java/com/example/stocksignal/data/repository/StockRepository.kt`.
@@ -555,6 +620,8 @@ Fields: ticker~name~exchange~price~percentChange~other
 - `RuleBasedSignalModel` (SignalModels.kt) — 7-metric composite scoring.
 - `SignalEngine` — orchestrates scoring + confidence calculation.
 - `IndicatorAlertEvaluator` — 8-metric threshold crossover detection.
+- `RangeBandCalculator` (RangeBand.kt) — likely-range band and unusual-move flag from up to 5 years of daily closes.
+- `ScoringBars` — which bars the score uses (intraday for Hours/Days, the daily window for Weeks/Months/Years).
 - `AiSignalScorer` — Gemma3-1B-IT prompt building, caching, response parsing.
 
 ### Data
@@ -574,6 +641,9 @@ Fields: ticker~name~exchange~price~percentChange~other
 - Make sure the project builds and passes tests after each todo item is done.
 
 ## Commands
+Gradle 8.13 cannot run on Java 25 (the build fails with just "What went wrong: 25.0.4.1"). Use JDK 17–21, e.g.
+`export JAVA_HOME=~/Library/Java/JavaVirtualMachines/corretto-21.0.6/Contents/Home`.
+
 Build:
 - `./gradlew assembleDebug`
 
