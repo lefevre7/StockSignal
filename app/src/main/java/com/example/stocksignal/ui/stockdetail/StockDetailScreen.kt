@@ -265,7 +265,8 @@ fun StockDetailScreen(
                 range = state.scoringRange ?: state.range,
                 aiGenerationState = state.aiGenerationState,
                 band = state.band,
-                unusualMove = state.unusualMove
+                unusualMove = state.unusualMove,
+                scorePending = state.scorePending
             )
             Spacer(modifier = Modifier.height(16.dp))
 
@@ -488,7 +489,8 @@ private fun PriceSignalSection(
     range: ChartRange,
     aiGenerationState: AiGenerationState = AiGenerationState.IDLE,
     band: RangeBand? = null,
-    unusualMove: UnusualMove? = null
+    unusualMove: UnusualMove? = null,
+    scorePending: Boolean
 ) {
     val last = series.lastOrNull()
     val prev = series.getOrNull(series.lastIndex - 1)
@@ -536,7 +538,15 @@ private fun PriceSignalSection(
                     UnusualMoveChip(move = it, modifier = Modifier.testTag("stock_unusual_move"))
                 }
                 Spacer(modifier = Modifier.height(8.dp))
-                SignalChip(tier = signalTier, label = signalTier.label)
+                if (scorePending) {
+                    Text(
+                        text = SCORE_PENDING_LABEL,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.testTag("stock_score_pending")
+                    )
+                } else {
+                    SignalChip(tier = signalTier, label = signalTier.label)
+                }
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = "Signal for ${range.label}",
@@ -545,12 +555,14 @@ private fun PriceSignalSection(
                 )
             }
             Spacer(modifier = Modifier.width(12.dp))
-        SignalBadge(
-            tier = signalTier,
-            score = displayScore,
-            confidence = displayConfidence,
-            ticker = null
-        )
+            if (!scorePending) {
+                SignalBadge(
+                    tier = signalTier,
+                    score = displayScore,
+                    confidence = displayConfidence,
+                    ticker = null
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(12.dp))
@@ -574,14 +586,19 @@ private fun PriceSignalSection(
                 modifier = Modifier.testTag("stock_sell_held_back")
             )
         }
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = signalTier.summary,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
-        )
+        if (!scorePending) {
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = signalTier.summary,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+            )
+        }
     }
 }
+
+/** Shown in place of the badge while a Weeks/Months/Years score waits for the stock's daily bars. */
+internal const val SCORE_PENDING_LABEL = "Scoring on daily bars…"
 
 @Composable
 private fun BandSummary(band: RangeBand) {

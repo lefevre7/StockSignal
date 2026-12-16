@@ -124,8 +124,8 @@ class StockDetailViewModelTest {
         }
 
         every { signalsRepository.eventsForTicker(any()) } returns historyFlow
-        coEvery { signalsRepository.checkCachedSignal(any(), any(), any()) } returns null
-        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any()) } returns null
+        coEvery { signalsRepository.checkCachedSignal(any(), any(), any(), any()) } returns null
+        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any(), any()) } returns null
 
         coEvery { stockRepository.getSeriesForDetail(any(), any(), any()) } returns
             Result.Error(IllegalStateException("Series unavailable"), "Series unavailable")
@@ -463,7 +463,7 @@ class StockDetailViewModelTest {
     }
 
     @Test
-    fun `band centres on a newer chart price and clears when daily bars fail`() = runTest(mainDispatcherRule.dispatcher) {
+    fun `band centres on a newer chart price and keeps its bars when a refresh fails`() = runTest(mainDispatcherRule.dispatcher) {
         val daily = dailyBars(400)
         val lastDay = daily.last().time
         val chart = listOf(
@@ -486,13 +486,99 @@ class StockDetailViewModelTest {
         advanceUntilIdle()
         assertEquals(daily.last().close, viewModel.uiState.value.band!!.center, 0.0)
 
+        // A failed refresh keeps the bars already loaded, so the band and the score don't fall back to the chart.
         coEvery { stockRepository.getDailyHistory("AMD", true) } returns
             Result.Error(IllegalStateException("blocked"), "blocked")
         viewModel.refresh()
         advanceUntilIdle()
         coVerify { stockRepository.getDailyHistory("AMD", true) }
-        assertNull(viewModel.uiState.value.band)
+        assertEquals(daily.last().close, viewModel.uiState.value.band!!.center, 0.0)
         assertNull(viewModel.uiState.value.unusualMove)
+    }
+
+    @Test
+    fun `a months score waits for the daily bars, then scores them once`() = runTest(mainDispatcherRule.dispatcher) {
+        val daily = dailyBars(400)
+        val chart = (0 until 40).map { i ->
+            val c = daily.last().close * (1 + 0.001 * kotlin.math.sin(i * 0.9))
+            PriceCandle(daily.last().time.plusDays(1).withHour(9).plusMinutes(10L * i), c, c, c, c, 10L)
+        }
+        val gate = CompletableDeferred<Unit>()
+        coEvery { stockRepository.getDailyHistory("AMD", false) } coAnswers {
+            gate.await()
+            Result.Success(daily)
+        }
+        coEvery { stockRepository.getSeriesForDetail("AMD", ChartRange.ONE_DAY, false) } returns Result.Success(chart)
+
+        val viewModel = createViewModel()
+        viewModel.setTicker("AMD")
+        advanceUntilIdle()
+        val waiting = viewModel.uiState.value
+        assertEquals(chart, waiting.series)
+        assertTrue("no score from the 10-minute chart while the daily bars load", waiting.scorePending)
+        assertNull(waiting.signal)
+        assertEquals(ChartRange.SIX_MONTH, waiting.scoringRange)
+        coVerify(exactly = 0) { signalsRepository.checkCachedSignal(any(), any(), any(), any()) }
+
+        gate.complete(Unit)
+        advanceUntilIdle()
+        val scored = viewModel.uiState.value
+        assertFalse(scored.scorePending)
+        assertTrue(scored.signal != null)
+        coVerify(exactly = 1) { signalsRepository.checkCachedSignal("AMD", any(), ChartRange.SIX_MONTH, daily) }
+        coVerify(exactly = 1) { signalsRepository.computeSignal("AMD", any(), ChartRange.SIX_MONTH, any(), false, daily) }
+    }
+
+    @Test
+    fun `an empty daily refresh keeps the bars and the score`() = runTest(mainDispatcherRule.dispatcher) {
+        val daily = dailyBars(400)
+        coEvery { stockRepository.getDailyHistory("AMD", false) } returns Result.Success(daily)
+        coEvery { stockRepository.getSeriesForDetail("AMD", any(), any()) } returns Result.Success(daily.takeLast(126))
+
+        val viewModel = createViewModel()
+        viewModel.setTicker("AMD")
+        advanceUntilIdle()
+        val before = viewModel.uiState.value.signal
+        assertTrue(before != null)
+
+        coEvery { stockRepository.getDailyHistory("AMD", true) } returns Result.Success(emptyList())
+        viewModel.refresh()
+        advanceUntilIdle()
+        assertEquals(daily.last().close, viewModel.uiState.value.band!!.center, 0.0)
+        assertEquals(before!!.score, viewModel.uiState.value.signal!!.score)
+    }
+
+    @Test
+    fun `daily bars that arrive before the chart are scored when the chart loads`() = runTest(mainDispatcherRule.dispatcher) {
+        val daily = dailyBars(400)
+        val chartGate = CompletableDeferred<Unit>()
+        coEvery { stockRepository.getDailyHistory("AMD", false) } returns Result.Success(daily)
+        coEvery { stockRepository.getSeriesForDetail("AMD", ChartRange.ONE_DAY, false) } coAnswers {
+            chartGate.await()
+            Result.Success(daily.takeLast(30))
+        }
+
+        val viewModel = createViewModel()
+        viewModel.setTicker("AMD")
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.series.isEmpty())
+        assertNull(viewModel.uiState.value.signal)
+
+        chartGate.complete(Unit)
+        advanceUntilIdle()
+        assertFalse(viewModel.uiState.value.scorePending)
+        coVerify(exactly = 1) { signalsRepository.checkCachedSignal("AMD", any(), ChartRange.SIX_MONTH, daily) }
+    }
+
+    @Test
+    fun `an empty chart reports no data and nothing pending`() = runTest(mainDispatcherRule.dispatcher) {
+        coEvery { stockRepository.getSeriesForDetail("AMD", any(), any()) } returns Result.Success(emptyList())
+
+        val viewModel = createViewModel()
+        viewModel.setTicker("AMD")
+        advanceUntilIdle()
+        assertEquals("No data available.", viewModel.uiState.value.errorMessage)
+        assertFalse(viewModel.uiState.value.scorePending)
     }
 
     @Test
@@ -538,7 +624,8 @@ class StockDetailViewModelTest {
             signalsRepository.checkCachedSignal(
                 "AMD",
                 match { com.example.stocksignal.domain.signal.RuleBasedSignalModel.isDailyBars(it) && it.size in 170..190 },
-                ChartRange.SIX_MONTH
+                ChartRange.SIX_MONTH,
+                daily
             )
         }
 
@@ -546,7 +633,7 @@ class StockDetailViewModelTest {
         viewModel.refresh()
         advanceUntilIdle()
         assertEquals(ChartRange.ONE_DAY, viewModel.uiState.value.scoringRange)
-        coVerify { signalsRepository.checkCachedSignal("AMD", chart, ChartRange.ONE_DAY) }
+        coVerify { signalsRepository.checkCachedSignal("AMD", chart, ChartRange.ONE_DAY, daily) }
     }
 
     private fun dailyBars(count: Int): List<PriceCandle> {

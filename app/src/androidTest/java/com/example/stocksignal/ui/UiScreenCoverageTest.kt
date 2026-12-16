@@ -40,6 +40,7 @@ import com.example.stocksignal.ui.search.WatchlistSummary
 import com.example.stocksignal.ui.settings.SettingsScreen
 import com.example.stocksignal.ui.signals.SignalsFeedScreen
 import com.example.stocksignal.ui.signals.SignalsFeedUiState
+import com.example.stocksignal.ui.stockdetail.SCORE_PENDING_LABEL
 import com.example.stocksignal.ui.stockdetail.StockDetailScreen
 import com.example.stocksignal.ui.stockdetail.StockDetailTab
 import com.example.stocksignal.ui.watchlist.WatchlistScreen
@@ -180,6 +181,7 @@ class UiScreenCoverageTest {
         composeRule.onNodeWithTag("watchlist_unusual_move_AAPL", useUnmergedTree = true).assertExists()
         composeRule.onNodeWithText("Unusual move: +7.8% today, 3.4× its usual ±2.3%").assertExists()
         assertTrue(composeRule.onAllNodesWithTag("watchlist_unusual_move_MSFT", useUnmergedTree = true).fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithTag("watchlist_score_pending_AAPL", useUnmergedTree = true).fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithText("Add note").fetchSemanticsNodes().isNotEmpty())
         composeRule.onNodeWithTag("watchlist_remove_AAPL", useUnmergedTree = true).performScrollTo().performClick()
         composeRule.onNodeWithTag("watchlist_snooze_AAPL", useUnmergedTree = true).performScrollTo().performClick()
@@ -188,6 +190,28 @@ class UiScreenCoverageTest {
 
         assertEquals("AAPL", removedSymbol)
         assertEquals("AAPL", snoozedSymbol)
+    }
+
+    @Test
+    fun watchlistScreen_showsScoringWhileDailyBarsLoad() {
+        composeRule.setStockSignalContent {
+            WatchlistScreen(
+                items = listOf(sampleWatchlistCardState(symbol = "NVDA").copy(signal = null, scorePending = true)),
+                onClearError = {},
+                onClearStooqBlock = {},
+                onReorder = {},
+                onRemove = {},
+                onSnooze = {},
+                onSearchClick = {},
+                onOpenDetail = { _, _ -> },
+                onAddNote = {},
+                onOpenAlert = {}
+            )
+        }
+
+        // A card waiting for its daily bars shows "Scoring…" in place of the badge.
+        composeRule.onNodeWithTag("watchlist_score_pending_NVDA", useUnmergedTree = true).assertExists()
+        composeRule.onNodeWithText("Scoring…", useUnmergedTree = true).assertExists()
     }
 
     @Test
@@ -456,8 +480,15 @@ class UiScreenCoverageTest {
         composeRule.onNodeWithTag("stock_sell_held_back").assertExists()
         composeRule.onNodeWithText("Sell held back: only 1 of the 7 rules points to Sell, and a Sell needs 3.")
             .assertExists()
-        composeRule.runOnUiThread { state = state.copy(signal = sampleSignalResult()) }
+        // While the daily bars load, the price card shows "Scoring on daily bars…" in place of the badge.
+        assertTrue(composeRule.onAllNodesWithTag("stock_score_pending").fetchSemanticsNodes().isEmpty())
+        composeRule.runOnUiThread { state = state.copy(signal = null, scorePending = true) }
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("stock_score_pending").assertExists()
+        composeRule.onNodeWithText(SCORE_PENDING_LABEL).assertExists()
+        composeRule.runOnUiThread { state = state.copy(signal = sampleSignalResult(), scorePending = false) }
+        composeRule.waitForIdle()
+        assertTrue(composeRule.onAllNodesWithTag("stock_score_pending").fetchSemanticsNodes().isEmpty())
         composeRule.onNodeWithText("Indicator alerts").assertIsDisplayed()
         composeRule.onNodeWithText("Save").performClick()
         composeRule.onNodeWithText("Download translation and scoring model").assertIsDisplayed()

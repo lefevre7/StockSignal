@@ -18,10 +18,17 @@ data class ModelScoreResult(
 
 object RuleBasedSignalModel {
 
+    /**
+     * Scores [candles] with the seven rules. [bandHistory] is the stock's daily history (up to five years) that
+     * the likely-range band and the unusual-move chip use; when it ends on the same bar as [candles], the
+     * big-move rule measures today's move against that band, so its "N× usual" matches the chip. Without it
+     * the band comes from [candles] themselves (EWMA when they span under a year).
+     */
     fun compute(
         candles: List<PriceCandle>,
         range: ChartRange,
-        holdingPeriod: com.example.stocksignal.data.settings.HoldingPeriod = com.example.stocksignal.data.settings.HoldingPeriod.MONTHS
+        holdingPeriod: com.example.stocksignal.data.settings.HoldingPeriod = com.example.stocksignal.data.settings.HoldingPeriod.MONTHS,
+        bandHistory: List<PriceCandle>? = null
     ): ModelScoreResult? {
         if (candles.size < 20) return null
         val closes = candles.map { it.close }
@@ -36,9 +43,6 @@ object RuleBasedSignalModel {
         val rsi = IndicatorCalculator.rsi(closes, config.rsiPeriod)
         val macd = IndicatorCalculator.macd(closes, config.macdFast, config.macdSlow, config.macdSignal)
         val bollinger = IndicatorCalculator.bollinger(closes, config.bbPeriod, config.bbStdDev)
-        val atr = IndicatorCalculator.atr(candles, config.atrPeriod)
-        val atrPercent = if (atr != null && lastClose > 0) atr / lastClose else null
-        val volatilityScale = volatilityScale(atrPercent)
 
         val reasons = mutableListOf<SignalReason>()
         val metricScores = mutableMapOf<String, Int>()
@@ -81,8 +85,7 @@ object RuleBasedSignalModel {
                     )
                 )
             }
-            val scaledMaScore = (maScore * volatilityScale).roundToInt().coerceIn(-100, 100)
-            metricScores["ma"] = scaledMaScore
+            metricScores["ma"] = maScore.roundToInt().coerceIn(-100, 100)
         }
 
         if (rsi != null) {
@@ -112,8 +115,7 @@ object RuleBasedSignalModel {
                     )
                 )
             }
-            val scaledRsiScore = (rsiScore * volatilityScale).roundToInt().coerceIn(-100, 100)
-            metricScores["rsi"] = scaledRsiScore
+            metricScores["rsi"] = rsiScore.roundToInt().coerceIn(-100, 100)
         }
 
         // On daily bars MACD and Bollinger count the other way round: in 20 years of daily data (forecast
@@ -178,8 +180,7 @@ object RuleBasedSignalModel {
                     )
                 }
             }
-            val scaledMacdScore = (macdScore * volatilityScale).roundToInt().coerceIn(-100, 100)
-            metricScores["macd"] = scaledMacdScore
+            metricScores["macd"] = macdScore.roundToInt().coerceIn(-100, 100)
         }
 
         if (bollinger != null) {
@@ -236,8 +237,7 @@ object RuleBasedSignalModel {
                     )
                 }
             }
-            val scaledBbScore = (bbScore * volatilityScale).roundToInt().coerceIn(-100, 100)
-            metricScores["bb"] = scaledBbScore
+            metricScores["bb"] = bbScore.roundToInt().coerceIn(-100, 100)
         }
 
         val priceChangePct = if (prevClose == 0.0) 0.0 else ((lastClose - prevClose) / prevClose) * 100.0
@@ -253,8 +253,7 @@ object RuleBasedSignalModel {
                     model = "volume"
                 )
             )
-            val scaledVolScore = (volMomentumScore * volatilityScale).roundToInt().coerceIn(-100, 100)
-            metricScores["volume"] = scaledVolScore
+            metricScores["volume"] = volMomentumScore.roundToInt().coerceIn(-100, 100)
         }
 
         if (candles.size >= 21) {
@@ -285,8 +284,7 @@ object RuleBasedSignalModel {
                     )
                 )
             }
-            val scaledBreakoutScore = (breakoutScore * volatilityScale).roundToInt().coerceIn(-100, 100)
-            metricScores["breakout"] = scaledBreakoutScore
+            metricScores["breakout"] = breakoutScore.roundToInt().coerceIn(-100, 100)
         }
 
         // Big-move rule. On daily bars it measures today's move against the stock's usual daily size from
@@ -295,7 +293,11 @@ object RuleBasedSignalModel {
         // year when followed stock by stock. Without enough daily history for a band it falls back to the
         // rolling z-score, still faded. Intraday bars keep the textbook reading.
         val returnWindow = config.rollingReturnZScoreWindow
-        val bandSigma = if (flipOnDailyBars) RangeBandCalculator.compute(closes, horizonDays = 1)?.lastDaySigma else null
+        val bandSigma = if (flipOnDailyBars) {
+            RangeBandCalculator.compute(bandCloses(candles, bandHistory), horizonDays = 1)?.lastDaySigma
+        } else {
+            null
+        }
         val bandMultiple = if (bandSigma != null && bandSigma > 0.0 && prevClose > 0.0) ln(lastClose / prevClose) / bandSigma else null
         val returnZScore = bandMultiple
             ?: if (candles.size >= returnWindow + 1) IndicatorCalculator.rollingReturnZScore(closes, returnWindow) else null
@@ -328,8 +330,7 @@ object RuleBasedSignalModel {
                     )
                 }
             )
-            val scaledZScore = (zScoreImpact * volatilityScale).roundToInt().coerceIn(-100, 100)
-            metricScores["zscore"] = scaledZScore
+            metricScores["zscore"] = zScoreImpact.roundToInt().coerceIn(-100, 100)
         }
 
         if (metricScores.isEmpty()) return null
@@ -352,6 +353,15 @@ object RuleBasedSignalModel {
         }
     }
 
+    /**
+     * Daily closes for the band behind the big-move rule and the confidence: [bandHistory] when it is non-empty
+     * and ends on the same bar as [candles], otherwise the closes of [candles].
+     */
+    internal fun bandCloses(candles: List<PriceCandle>, bandHistory: List<PriceCandle>?): List<Double> {
+        val history = bandHistory?.takeIf { it.isNotEmpty() && candles.isNotEmpty() && it.last().time == candles.last().time }
+        return (history ?: candles).map { it.close }
+    }
+
     /** Gaps between candles of at least this many minutes (median) mean daily or longer bars. */
     internal const val DAILY_GAP_MINUTES = 12 * 60L
 
@@ -365,15 +375,6 @@ object RuleBasedSignalModel {
     private fun volumeBoost(volumeZ: Double?): Double {
         if (volumeZ == null) return 0.0
         return (volumeZ - 1.5).coerceIn(0.0, 1.5) * 8.0
-    }
-
-    private fun volatilityScale(atrPercent: Double?): Double {
-        if (atrPercent == null) return 1.0
-        return when {
-            atrPercent < 0.002 -> 0.6
-            atrPercent < 0.005 -> 0.8
-            else -> 1.0
-        }
     }
 
     private fun reason(

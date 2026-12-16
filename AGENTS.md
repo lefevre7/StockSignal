@@ -581,11 +581,15 @@ Branch `feature/range-band-rule-flips`. Evidence and test code live in `~/Androi
 - **Daily bars for Weeks/Months/Years everywhere (11A):** `ScoringBars` picks the bars to score; the detail
   screen (from its 5-year history), watchlist cards (their 5-year daily history, cut to the window), background watchlist
   and mover alerts and indicator-alert scores all score the holding period's daily window, so the flips and
-  the faded big-move rule apply on every screen. Hours/Days keep 10-minute bars. Background runs fetch the
-  daily series only when the fetched series doesn't already cover the window (24-hour cache).
+  the faded big-move rule apply on every screen. Hours/Days keep 10-minute bars. Background runs (watchlist,
+  movers, indicator-alert scores) use the same 5-year daily history as the screens: the 24-hour cache read
+  without a request (`getFreshCachedSeries(…, FIVE_YEAR)`), a paced `getDailyHistory` only when it is missing or
+  stale, a fetched 5-year daily series as is; the window is cut from it. If it can't be had, the fetched series is
+  scored alone (cut to the window when it covers it).
 - **Confidence uses the band (answer 10B: "keep it, with band width in place of ATR"):** the calm part (10%)
   of `SignalEngine`'s confidence uses `dailyRange` = half the width of the next day's likely range as a fraction
-  of the price (`bandHalfWidth`, from the scoring bars when they are daily: EWMA on 6 months, GARCH on 5 years).
+  of the price (`bandHalfWidth`: from the 5-year history when the caller passes it, see "One band everywhere";
+  otherwise from the scoring bars when they are daily, EWMA under a year, GARCH from a year).
   10-minute bars (Hours/Days) and daily histories under 61 closes keep ATR(14) ÷ close. The weights are
   unchanged: 50% score size, 40% agreement, 10% calm (range ÷ 5%, capped at 1); `MetricExplanations.CONFIDENCE`
   now describes exactly this.
@@ -593,7 +597,34 @@ Branch `feature/range-band-rule-flips`. Evidence and test code live in `~/Androi
   with the detail screen) for the chip and for Weeks/Months/Years scoring; when today's intraday series is
   under 20 bars, its last 6 months stand in. The watchlist no longer requests the separate 6-month daily
   series, so Weeks/Months/Years make the same number of requests as before and Hours/Days add one cached
-  daily request per stock per day.
+  daily request per stock per day. Since 2026-12-15 a refresh first paints every new card from the caches
+  (today's 10-minute cache and the 5-year cache) with no request and no Gemma run, then fetches each stock's
+  live bars and 5-year history one at a time (`paintFromCache`, then `fetchMarketData`).
+
+## Review fixes (2026-12-15)
+
+From the code review of `b2877c3` (the owner's answers 1A and 2A); lab evidence unchanged.
+- **One band everywhere:** the big-move rule and the confidence's calm part take the band from the stock's
+  5-year daily history whenever the caller has it and it ends on the scored bar (`bandHistory` through
+  `SignalsRepository.computeSignal`/`checkCachedSignal` → `SignalEngine.computeSignal` →
+  `RuleBasedSignalModel.compute`; `RuleBasedSignalModel.bandCloses`). Before, Weeks/Months scored 6 months of
+  bars and so measured the move against an EWMA from those bars, while the chip and the lab test used GARCH on
+  the full history: the reason's "N× usual" and the chip could disagree. The detail screen, watchlist cards and
+  background runs all pass the history; `evaluateAndStoreSignal` (fetch-time events) still uses the fetched bars.
+- **No score from the wrong bars:** on Weeks/Months/Years the detail screen holds the score until the 5-year
+  history has loaded or failed (`StockDetailUiState.scorePending`, "Scoring on daily bars…", testTag
+  `stock_score_pending`), then scores once; before, it scored the chart's bars (e.g. 10-minute, textbook
+  reading) and changed tier a moment later, starting Gemma twice. A failed or empty refresh keeps the bars
+  already loaded. New watchlist cards painted from the caches without a cached 5-year history show "Scoring…"
+  (`WatchlistCardState.scorePending`, testTag `watchlist_score_pending_<SYMBOL>`) until the live pass scores them.
+- **Volatility scaling removed (2A):** `RuleBasedSignalModel` no longer computes ATR or scales its per-rule
+  scores (×0.6 / ×0.8 for very calm bars); the badge never used those scaled values (`SignalEngine` reads the
+  reasons' unscaled impacts), so nothing visible changes.
+- **Test status (2026-12-15):** 694 unit tests pass. On the 4GB_Ram emulator all 72 instrumented tests pass (1 skipped,
+  as before) except `SettingsFlowIsolationIntegrationTest.settingsChangeEmitsUpdatedValue`, which timed out (5 s) in 2
+  of 3 runs and passed once (settings DataStore, untouched here). `mergedDebugCoverageVerification` (the 100% gate behind `check`) fails
+  project-wide and did before: 75.1% of lines, 55.7% of branches, 61 classes never run. Of the 191 lines this change
+  touched, 188 are covered (the other 3 are a suspend-function header and two older default values).
 - **Done:** 10B and the watchlist chip (2026-12-15). The owner's answer 28 replaced the unusual-move-alerts
   plan (13A): the unusual move lives in the score, so score-based alerts carry it.
 - **Band constants:** fixed. Refitting them every year was 0.4–0.5% better than never refitting over

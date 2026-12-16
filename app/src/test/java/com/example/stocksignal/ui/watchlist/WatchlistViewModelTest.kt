@@ -17,6 +17,7 @@ import com.example.stocksignal.data.stooq.model.Result
 import com.example.stocksignal.data.stooq.network.StooqRequestBlocker
 import com.example.stocksignal.domain.model.ChartRange
 import com.example.stocksignal.domain.model.PriceCandle
+import com.example.stocksignal.domain.model.StockOverview
 import com.example.stocksignal.domain.signal.RuleBasedSignalModel
 import com.example.stocksignal.notifications.NotificationDiagnosticsRepository
 import com.example.stocksignal.testutil.MainDispatcherRule
@@ -27,6 +28,7 @@ import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
@@ -36,6 +38,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -78,7 +81,7 @@ class WatchlistViewModelTest {
         every { diagnosticsRepository.stooqBlockedFlow() } returns flowOf(NotificationDiagnosticsRepository.StooqBlockedInfo(null, null, null))
         coEvery { stockRepository.getFreshCachedSeries(any(), any()) } returns Result.Error(Exception("none"), "none")
         coEvery { stockRepository.getStockOverview(any()) } returns Result.Error(Exception("none"), "none")
-        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any()) } returns null
+        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any(), any()) } returns null
         coEvery { stockRepository.getDailyHistory(any(), any()) } returns Result.Error(Exception("none"), "none")
     }
 
@@ -126,7 +129,8 @@ class WatchlistViewModelTest {
         advanceUntilIdle()
         coVerify {
             signalsRepository.computeSignal(
-                symbol, match { RuleBasedSignalModel.isDailyBars(it) && it.size in 170..190 }, ChartRange.SIX_MONTH, any(), false
+                symbol, match { RuleBasedSignalModel.isDailyBars(it) && it.size in 170..190 }, ChartRange.SIX_MONTH, any(), false,
+                daily
             )
         }
         coVerify(exactly = 0) { stockRepository.getDailySeriesFallback(any(), any(), any()) }
@@ -139,7 +143,7 @@ class WatchlistViewModelTest {
         start(HoldingPeriod.YEARS)
         advanceUntilIdle()
         coVerify {
-            signalsRepository.computeSignal(symbol, match { it.size in 1820..1830 }, ChartRange.FIVE_YEAR, any(), false)
+            signalsRepository.computeSignal(symbol, match { it.size in 1820..1830 }, ChartRange.FIVE_YEAR, any(), false, daily)
         }
     }
 
@@ -149,7 +153,7 @@ class WatchlistViewModelTest {
         coEvery { stockRepository.getDailyHistory(symbol, any()) } returns Result.Success(daily)
         start(HoldingPeriod.HOURS)
         advanceUntilIdle()
-        coVerify { signalsRepository.computeSignal(symbol, intraday, ChartRange.ONE_DAY, any(), false) }
+        coVerify { signalsRepository.computeSignal(symbol, intraday, ChartRange.ONE_DAY, any(), false, daily) }
         coVerify(exactly = 0) { stockRepository.getDailySeriesFallback(any(), any(), any()) }
     }
 
@@ -160,7 +164,7 @@ class WatchlistViewModelTest {
         start(HoldingPeriod.WEEKS)
         advanceUntilIdle()
         coVerify(exactly = 1) { stockRepository.getDailyHistory(symbol, any()) }
-        coVerify { signalsRepository.computeSignal(symbol, match { it.size in 170..190 }, ChartRange.SIX_MONTH, any(), false) }
+        coVerify { signalsRepository.computeSignal(symbol, match { it.size in 170..190 }, ChartRange.SIX_MONTH, any(), false, daily) }
     }
 
     @Test
@@ -170,6 +174,96 @@ class WatchlistViewModelTest {
         start(HoldingPeriod.MONTHS)
         advanceUntilIdle()
         coVerify { signalsRepository.computeSignal(symbol, intraday, ChartRange.ONE_DAY, any(), false) }
+    }
+
+    // --------------------------------------------------------------------------- first paint from the caches
+
+    @Test
+    fun `cards show from the caches before any request, the score waiting for daily bars`() = runTest(mainDispatcherRule.dispatcher) {
+        val live = CompletableDeferred<Result<List<PriceCandle>>>()
+        coEvery { stockRepository.getFreshCachedSeries(symbol, ChartRange.ONE_DAY) } returns Result.Success(intraday)
+        coEvery { stockRepository.getSeries(symbol, ChartRange.ONE_DAY, true, null) } coAnswers { live.await() }
+        coEvery { stockRepository.getDailyHistory(symbol, any()) } returns Result.Success(daily)
+
+        val vm = start(HoldingPeriod.MONTHS)
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { vm.watchlistCards.collect {} }
+        advanceUntilIdle()
+        val painted = vm.watchlistCards.value.single()
+        assertEquals(intraday.last().close, painted.price!!, 0.0)
+        assertTrue("Months waits for the daily bars instead of scoring the intraday bars", painted.scorePending)
+        assertNull(painted.signal)
+        coVerify(exactly = 0) { signalsRepository.computeSignal(any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 0) { stockRepository.getStockOverview(any()) }
+
+        live.complete(Result.Success(intraday))
+        advanceUntilIdle()
+        assertFalse(vm.watchlistCards.value.single().scorePending)
+        coVerify(exactly = 1) {
+            signalsRepository.computeSignal(symbol, match { it.size in 170..190 }, ChartRange.SIX_MONTH, any(), false, daily)
+        }
+    }
+
+    @Test
+    fun `a cached daily history scores the first paint without Gemma or a request`() = runTest(mainDispatcherRule.dispatcher) {
+        coEvery { stockRepository.getFreshCachedSeries(symbol, ChartRange.ONE_DAY) } returns Result.Success(intraday)
+        coEvery { stockRepository.getFreshCachedSeries(symbol, ChartRange.FIVE_YEAR) } returns Result.Success(daily)
+        coEvery { stockRepository.getSeries(symbol, ChartRange.ONE_DAY, true, null) } coAnswers {
+            CompletableDeferred<Result<List<PriceCandle>>>().await()
+        }
+
+        start(HoldingPeriod.MONTHS)
+        advanceUntilIdle()
+        coVerify(exactly = 1) {
+            signalsRepository.computeSignal(symbol, match { it.size in 170..190 }, ChartRange.SIX_MONTH, null, true, daily)
+        }
+        coVerify(exactly = 0) { stockRepository.getDailyHistory(any(), any()) }
+        coVerify(exactly = 0) { stockRepository.getStockOverview(any()) }
+    }
+
+    @Test
+    fun `a failure while painting from the cache still fetches live data`() = runTest(mainDispatcherRule.dispatcher) {
+        coEvery { stockRepository.getFreshCachedSeries(symbol, ChartRange.ONE_DAY) } returns Result.Success(intraday)
+        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), true, any()) } throws IllegalStateException("cache")
+        coEvery { stockRepository.getSeries(symbol, ChartRange.ONE_DAY, true, null) } returns Result.Success(intraday)
+
+        start(HoldingPeriod.HOURS)
+        advanceUntilIdle()
+        coVerify { stockRepository.getSeries(symbol, ChartRange.ONE_DAY, true, null) }
+        coVerify { signalsRepository.computeSignal(symbol, intraday, ChartRange.ONE_DAY, any(), false, any()) }
+    }
+
+    @Test
+    fun `a card shows before any data arrives, with nothing pending`() = runTest(mainDispatcherRule.dispatcher) {
+        coEvery { stockRepository.getSeries(symbol, ChartRange.ONE_DAY, true, null) } coAnswers {
+            CompletableDeferred<Result<List<PriceCandle>>>().await()
+        }
+        val card = cards(HoldingPeriod.MONTHS).single()
+        assertNull(card.price)
+        assertNull(card.unusualMove)
+        assertFalse(card.scorePending)
+    }
+
+    @Test
+    fun `a second refresh within ten minutes reuses the cards`() = runTest(mainDispatcherRule.dispatcher) {
+        val list = MutableStateFlow(listOf(entity()))
+        every { watchlistRepository.watchlistFlow } returns list
+        coEvery { stockRepository.getSeries(symbol, ChartRange.ONE_DAY, true, null) } returns Result.Success(intraday)
+        start(HoldingPeriod.HOURS)
+        advanceUntilIdle()
+        list.value = listOf(entity().copy(notes = "edited"))
+        advanceUntilIdle()
+        coVerify(exactly = 1) { stockRepository.getFreshCachedSeries(symbol, ChartRange.ONE_DAY) }
+        coVerify(exactly = 1) { stockRepository.getSeries(symbol, ChartRange.ONE_DAY, true, null) }
+    }
+
+    @Test
+    fun `the live pass hands the overview to the AI score`() = runTest(mainDispatcherRule.dispatcher) {
+        val overview = StockOverview(symbol = symbol, peRatio = 20.0)
+        coEvery { stockRepository.getStockOverview(symbol) } returns Result.Success(overview)
+        coEvery { stockRepository.getSeries(symbol, ChartRange.ONE_DAY, true, null) } returns Result.Success(intraday)
+        start(HoldingPeriod.HOURS)
+        advanceUntilIdle()
+        coVerify { signalsRepository.computeSignal(symbol, intraday, ChartRange.ONE_DAY, overview, false, null) }
     }
 
     // --------------------------------------------------------------------------- unusual-move chip

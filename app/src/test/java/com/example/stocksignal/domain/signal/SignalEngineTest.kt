@@ -82,6 +82,24 @@ class SignalEngineTest {
     }
 
     @Test
+    fun `with the five-year history the calm part uses that history's band`() {
+        val closes = List(600) { 100.0 * kotlin.math.exp(0.01 * kotlin.math.sin(it * 0.7) + 0.05 * kotlin.math.sin(it * 0.03)) }
+        val history = dailyCandles(closes)
+        val window = history.takeLast(126)
+        val band = requireNotNull(RangeBandCalculator.compute(closes, horizonDays = 1))
+        val width = requireNotNull(SignalEngine.bandHalfWidth(window, history))
+        assertEquals((band.highs[0] - band.lows[0]) / 2 / band.center, width, 1e-12)
+        assertEquals(width, requireNotNull(SignalEngine.dailyRange(window, history)), 0.0)
+        assertTrue("the window alone gives another width", abs(width - requireNotNull(SignalEngine.bandHalfWidth(window))) > 1e-6)
+        assertEquals(SignalEngine.bandHalfWidth(window), SignalEngine.bandHalfWidth(window, history.dropLast(1)))
+    }
+
+    @Test
+    fun `fewer than 20 candles give no score`() {
+        assertNull(SignalEngine.computeSignal(dailyCandles(List(10) { 100.0 + it }), ChartRange.SIX_MONTH))
+    }
+
+    @Test
     fun `10-minute bars and short daily histories keep ATR`() {
         val intraday = sampleCandles(40)
         assertNull(SignalEngine.bandHalfWidth(intraday))

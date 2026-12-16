@@ -472,12 +472,20 @@ private fun WatchlistCard(
                         tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                     )
                 }
-                SignalBadge(
-                    tier = tier,
-                    score = displayScore,
-                    confidence = displayConfidence,
-                    ticker = item.item.symbol
-                )
+                if (item.scorePending) {
+                    Text(
+                        text = "Scoring…",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.testTag("watchlist_score_pending_${item.item.symbol}")
+                    )
+                } else {
+                    SignalBadge(
+                        tier = tier,
+                        score = displayScore,
+                        confidence = displayConfidence,
+                        ticker = item.item.symbol
+                    )
+                }
             }
         }
 

@@ -23,16 +23,22 @@ object SignalEngine {
     /** Where a held-back Sell lands: the most negative Hold score. */
     val HELD_SELL_SCORE: Int = SignalTier.NEUTRAL.minScore
 
+    /**
+     * The rule score for [candles]. [bandHistory] is the stock's daily history (up to five years) behind the
+     * likely-range band; when it ends on the same bar as [candles], the big-move rule and the confidence's calm
+     * part use that band, the same one the detail screen and the unusual-move chip show.
+     */
     fun computeSignal(
         candles: List<PriceCandle>,
         range: ChartRange,
         holdingPeriod: com.example.stocksignal.data.settings.HoldingPeriod = com.example.stocksignal.data.settings.HoldingPeriod.MONTHS,
-        generatedAt: LocalDateTime = LocalDateTime.now()
+        generatedAt: LocalDateTime = LocalDateTime.now(),
+        bandHistory: List<PriceCandle>? = null
     ): SignalResult? {
         if (candles.size < 5) return null
-        val dailyRange = dailyRange(candles)
+        val dailyRange = dailyRange(candles, bandHistory)
 
-        val model = RuleBasedSignalModel.compute(candles, range, holdingPeriod) ?: return null
+        val model = RuleBasedSignalModel.compute(candles, range, holdingPeriod, bandHistory) ?: return null
         
         // Get individual metric scores from the reasons
         val metricScores = mutableMapOf<String, Int>()
@@ -51,15 +57,22 @@ object SignalEngine {
     /**
      * How far the price usually moves in a day, as a fraction of the price, for the "calm" part of the
      * confidence (the owner's answer 10B: band width in place of ATR). On daily bars it is half the width of
-     * the likely-range band for the next day (shared GARCH, EWMA with under a year of bars); on 10-minute bars,
-     * which have no daily band, or with under 61 daily closes, it is ATR(14) as a fraction of the last close.
+     * the likely-range band for the next day, from [bandHistory] when it ends on the same bar (the five years the
+     * detail screen's band uses), otherwise from [candles] (shared GARCH, EWMA with under a year of bars); on
+     * 10-minute bars, which have no daily band, or with under 61 daily closes, it is ATR(14) as a fraction of the
+     * last close.
      */
-    internal fun dailyRange(candles: List<PriceCandle>): Double? = bandHalfWidth(candles) ?: atrPercent(candles)
+    internal fun dailyRange(candles: List<PriceCandle>, bandHistory: List<PriceCandle>? = null): Double? =
+        bandHalfWidth(candles, bandHistory) ?: atrPercent(candles)
 
-    /** Half the width of the next day's likely range, as a fraction of the price; null unless [candles] are daily bars with a band. */
-    internal fun bandHalfWidth(candles: List<PriceCandle>): Double? {
+    /**
+     * Half the width of the next day's likely range, as a fraction of the price; null unless [candles] are daily
+     * bars with a band. The band comes from [bandHistory] when it ends on the same bar as [candles].
+     */
+    internal fun bandHalfWidth(candles: List<PriceCandle>, bandHistory: List<PriceCandle>? = null): Double? {
         if (!RuleBasedSignalModel.isDailyBars(candles)) return null
-        val band = RangeBandCalculator.compute(candles.map { it.close }, horizonDays = 1) ?: return null
+        val band = RangeBandCalculator.compute(RuleBasedSignalModel.bandCloses(candles, bandHistory), horizonDays = 1)
+            ?: return null
         return (band.highs.first() - band.lows.first()) / 2.0 / band.center
     }
 

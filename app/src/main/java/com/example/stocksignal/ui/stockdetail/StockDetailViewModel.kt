@@ -65,6 +65,9 @@ class StockDetailViewModel @Inject constructor(
     private var aiSignalAppliedKey: AiSignalKey? = null
     private var bandJob: Job? = null
     private var dailyHistory: List<PriceCandle> = emptyList()
+
+    /** True once this ticker's daily history has loaded or failed; until then a daily-bar score is pending. */
+    private var dailyHistoryLoaded = false
     private var localModelDownloadJob: Job? = null
     private var pendingTranslation: PendingTranslation? = null
     private val promptedTranslationTickers = mutableSetOf<String>()
@@ -124,6 +127,7 @@ class StockDetailViewModel @Inject constructor(
             )
         }
         dailyHistory = emptyList()
+        dailyHistoryLoaded = false
         updateWatchlistMetadata()
         startHistoryObserver(ticker)
         loadSeries()
@@ -156,15 +160,20 @@ class StockDetailViewModel @Inject constructor(
                 is Result.Success -> result.data
                 is Result.Error -> {
                     Log.w(TAG, "Daily history unavailable for $ticker: ${result.message}")
-                    emptyList()
+                    null
                 }
             }
-            // setTicker cancels this job, so a stale ticker's bars never land here.
-            dailyHistory = daily
+            // setTicker cancels this job, so a stale ticker's bars never land here. A failed or empty refresh
+            // keeps the bars already loaded.
+            val fresh = daily?.takeIf { it.isNotEmpty() }
+            if (fresh != null) dailyHistory = fresh
+            val firstLoad = !dailyHistoryLoaded
+            dailyHistoryLoaded = true
             updateBand()
-            // A daily-bar holding period re-scores the chart on daily bars now that they are here (11A).
+            // A daily-bar holding period scores now: on the new daily bars, or, if the first load failed, on the
+            // chart's own bars (11A). Until then its score was pending.
             val state = _uiState.value
-            if (daily.isNotEmpty() && state.series.isNotEmpty() &&
+            if (state.series.isNotEmpty() && (firstLoad || fresh != null) &&
                 ScoringBars.usesDailyBars(settingsRepository.settingsFlow.first().holdingPeriod)
             ) {
                 handleSeriesSuccess(state.series, state.range)
@@ -943,6 +952,7 @@ class StockDetailViewModel @Inject constructor(
                             errorMessage = result.message,
                             series = emptyList(),
                             signal = null,
+                            scorePending = false,
                             indicators = null
                         )
                     }
@@ -959,6 +969,7 @@ class StockDetailViewModel @Inject constructor(
                     errorMessage = "No data available.",
                     series = emptyList(),
                     signal = null,
+                    scorePending = false,
                     indicators = null
                 )
             }
@@ -988,15 +999,24 @@ class StockDetailViewModel @Inject constructor(
         }
         val indicators = computeIndicators(series)
         val ticker = state.ticker
-        // Weeks, Months and Years score daily bars whatever chart is on screen (answer 11A); until the
-        // daily bars have loaded, the chart's own bars are scored.
+        // Weeks, Months and Years score daily bars whatever chart is on screen (answer 11A). Their score waits
+        // for the daily history (loadBand) so the badge never shows a score from the chart's bars and then
+        // changes; if the history can't be had, the chart's own bars are scored.
         var scoringSeries = series
         var scoringRange = range
+        var scorePending = false
+        val bandHistory = dailyHistory.ifEmpty { null }
         val baseSignal = try {
             val holdingPeriod = settingsRepository.settingsFlow.first().holdingPeriod
-            scoringSeries = ScoringBars.select(holdingPeriod, series, dailyHistory)
-            if (scoringSeries !== series) scoringRange = ScoringBars.scoringRange(holdingPeriod, range)
-            SignalEngine.computeSignal(scoringSeries, scoringRange, holdingPeriod)
+            if (ScoringBars.usesDailyBars(holdingPeriod) && !dailyHistoryLoaded) {
+                scorePending = true
+                scoringRange = ScoringBars.scoringRange(holdingPeriod, range)
+                null
+            } else {
+                scoringSeries = ScoringBars.select(holdingPeriod, series, bandHistory.orEmpty())
+                if (scoringSeries !== series) scoringRange = ScoringBars.scoringRange(holdingPeriod, range)
+                SignalEngine.computeSignal(scoringSeries, scoringRange, holdingPeriod, bandHistory = bandHistory)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to compute base signal for $ticker", e)
             null
@@ -1007,6 +1027,7 @@ class StockDetailViewModel @Inject constructor(
                 errorMessage = null,
                 series = series,
                 signal = baseSignal,
+                scorePending = scorePending,
                 indicators = indicators,
                 scoringRange = scoringRange
             )
@@ -1014,6 +1035,7 @@ class StockDetailViewModel @Inject constructor(
         if (dailyHistory.isNotEmpty()) {
             updateBand()
         }
+        if (scorePending) return
         val aiKey = AiSignalKey(
             ticker = ticker,
             range = scoringRange,
@@ -1044,7 +1066,7 @@ class StockDetailViewModel @Inject constructor(
         aiSignalJob = viewModelScope.launch {
             // First check cache synchronously and update UI immediately if available
             val cachedSignal = try {
-                signalsRepository.checkCachedSignal(ticker, scoringSeries, scoringRange)
+                signalsRepository.checkCachedSignal(ticker, scoringSeries, scoringRange, bandHistory)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to check cached signal for $ticker", e)
                 null
@@ -1068,7 +1090,7 @@ class StockDetailViewModel @Inject constructor(
             // Now generate fresh AI score (will update cache and UI when complete)
             Log.d(TAG, "Starting AI signal computation for $ticker/$range")
             val aiSignal = try {
-                signalsRepository.computeSignal(ticker, scoringSeries, scoringRange, overview)
+                signalsRepository.computeSignal(ticker, scoringSeries, scoringRange, overview, bandHistory = bandHistory)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 Log.d(TAG, "AI signal computation cancelled for $ticker")
                 _uiState.update { it.copy(aiGenerationState = AiGenerationState.IDLE) }
@@ -1220,5 +1242,7 @@ data class StockDetailUiState(
     val band: RangeBand? = null,
     val unusualMove: UnusualMove? = null,
     /** The range the score was computed on: the chart's, or the holding period's daily window (11A). */
-    val scoringRange: ChartRange? = null
+    val scoringRange: ChartRange? = null,
+    /** True while a Weeks/Months/Years score waits for the daily bars; the badge then shows "Scoring…". */
+    val scorePending: Boolean = false
 )

@@ -77,10 +77,12 @@ class SignalsRepository @Inject constructor(
     suspend fun checkCachedSignal(
         ticker: String,
         candles: List<PriceCandle>,
-        range: ChartRange
+        range: ChartRange,
+        bandHistory: List<PriceCandle>? = null
     ): SignalResult? {
         val settings = settingsRepository.settingsFlow.first()
-        val base = SignalEngine.computeSignal(candles, range, settings.holdingPeriod) ?: return null
+        val base = SignalEngine.computeSignal(candles, range, settings.holdingPeriod, bandHistory = bandHistory)
+            ?: return null
         val aiResult = aiSignalScorer.checkCache(ticker, candles, range)
         return if (aiResult != null) {
             Log.d(TAG, "[$ticker] Cache hit: returning signal with AI score=${aiResult.score}")
@@ -95,16 +97,22 @@ class SignalsRepository @Inject constructor(
         }
     }
 
+    /**
+     * The rule score for [candles] plus Gemma's AI score when it has one. [bandHistory] is the stock's daily
+     * history behind the likely-range band (see [SignalEngine.computeSignal]).
+     */
     suspend fun computeSignal(
         ticker: String,
         candles: List<PriceCandle>,
         range: ChartRange,
         overview: StockOverview? = null,
-        skipAiGeneration: Boolean = false
+        skipAiGeneration: Boolean = false,
+        bandHistory: List<PriceCandle>? = null
     ): SignalResult? {
         Log.d(TAG, "[$ticker] Computing signal with AI scoring (skipGeneration=$skipAiGeneration)")
         val settings = settingsRepository.settingsFlow.first()
-        val base = SignalEngine.computeSignal(candles, range, settings.holdingPeriod) ?: return null
+        val base = SignalEngine.computeSignal(candles, range, settings.holdingPeriod, bandHistory = bandHistory)
+            ?: return null
         val aiResult = aiSignalScorer.score(
             ticker = ticker,
             candles = candles,

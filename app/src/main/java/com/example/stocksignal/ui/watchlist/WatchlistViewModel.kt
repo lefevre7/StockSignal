@@ -74,7 +74,8 @@ class WatchlistViewModel @Inject constructor(
                 price = market?.price,
                 percentChange = market?.percentChange,
                 updatedAt = market?.updatedAt,
-                unusualMove = market?.unusualMove
+                unusualMove = market?.unusualMove,
+                scorePending = market?.scorePending ?: false
             )
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -145,47 +146,47 @@ class WatchlistViewModel @Inject constructor(
 
     private suspend fun refreshMarketData(items: List<WatchlistItemEntity>) = coroutineScope {
         val symbols = items.map { it.symbol }.toSet()
+        // First every new card from the caches, with no network request and no Gemma run, so the whole list
+        // shows at once; then each stock's live prices and daily history, one stock at a time.
+        val paintedFromCache = symbols.filter { paintFromCache(it) }.toSet()
         for (symbol in symbols) {
-            fetchMarketData(symbol)
+            fetchMarketData(symbol, refreshAfterCache = symbol in paintedFromCache)
         }
         marketData.update { current ->
             current.filterKeys { it in symbols }
         }
     }
 
-    private suspend fun fetchMarketData(symbol: String) {
+    /**
+     * Shows a card that has no data yet from today's cached intraday series and the cached daily history,
+     * without a network request or a Gemma run. Returns true when it did.
+     */
+    private suspend fun paintFromCache(symbol: String): Boolean {
+        if (marketData.value[symbol] != null) return false
+        return try {
+            val cached = stockRepository.getFreshCachedSeries(symbol, ChartRange.ONE_DAY) as? Result.Success
+                ?: return false
+            val history = (stockRepository.getFreshCachedSeries(symbol, ChartRange.FIVE_YEAR) as? Result.Success)?.data
+            updateMarketData(symbol, cached.data, history, ChartRange.ONE_DAY, cacheOnly = true)
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected error showing cached data for $symbol", e)
+            false
+        }
+    }
+
+    private suspend fun fetchMarketData(symbol: String, refreshAfterCache: Boolean) {
         try {
             val existing = marketData.value[symbol]
-            var usedCached = false
-            if (existing == null) {
-                when (val cached = stockRepository.getFreshCachedSeries(symbol, ChartRange.ONE_DAY)) {
-                    is Result.Success -> {
-                        updateMarketData(symbol, cached.data, null, ChartRange.ONE_DAY)
-                        usedCached = true
-                    }
-                    is Result.Error -> {
-                        // No fresh cache available; fall through to live fetch.
-                    }
-                }
-            }
-            if (existing != null && !isStale(existing) && !usedCached) return
+            if (existing != null && !isStale(existing) && !refreshAfterCache) return
 
             when (val result = stockRepository.getSeries(symbol, ChartRange.ONE_DAY, forceRefresh = true, eventType = null)) {
                 is Result.Success -> {
-                    // If intraday data doesn't have enough candles for signal computation (need 20+),
-                    // fall back to daily data which will have more history
+                    // Short intraday series (under 20 bars) show and score the daily history's last 6 months.
                     if (result.data.size < MIN_CANDLES_FOR_SIGNAL) {
                         Log.d(TAG, "Insufficient intraday candles for $symbol (${result.data.size}), falling back to daily")
-                        when (val fallback = stockRepository.getDailyHistory(symbol)) {
-                            is Result.Success -> updateMarketData(symbol, result.data, fallback.data, ChartRange.ONE_DAY)
-                            is Result.Error -> {
-                                Log.w(TAG, "Daily fallback failed for $symbol, using limited intraday data")
-                                updateMarketData(symbol, result.data, emptyList(), ChartRange.ONE_DAY)
-                            }
-                        }
-                    } else {
-                        updateMarketData(symbol, result.data, null, ChartRange.ONE_DAY)
                     }
+                    updateMarketData(symbol, result.data, dailyHistoryOrEmpty(symbol), ChartRange.ONE_DAY)
                 }
                 is Result.Error -> {
                     Log.w(TAG, "Error fetching market data for $symbol: ${result.message}")
@@ -204,17 +205,21 @@ class WatchlistViewModel @Inject constructor(
 
     /**
      * [dailyHistory] is the stock's five years of daily bars (the 24-hour cache the stock detail screen
-     * shares), or null when not fetched yet; an empty list means it couldn't be had. It gives the band behind
-     * the unusual-move chip, the Weeks/Months/Years scoring bars (answer 11A), and, cut to its last 6 months,
-     * the card's chart and bars when today's intraday series is too short.
+     * shares); null means not loaded yet, an empty list that it couldn't be had. It gives the band behind the
+     * unusual-move chip and the big-move rule, the Weeks/Months/Years scoring bars (answer 11A), and, cut to its
+     * last 6 months, the card's chart and bars when today's intraday series is too short. Until it is loaded a
+     * Weeks/Months/Years card shows "Scoring…" rather than scoring the intraday bars and changing a moment later
+     * (only a new card is painted without it, from the caches). [cacheOnly] skips the network (overview) and
+     * Gemma generation.
      */
     private suspend fun updateMarketData(
         symbol: String,
         intradaySeries: List<PriceCandle>,
         dailyHistory: List<PriceCandle>?,
-        range: ChartRange
+        range: ChartRange,
+        cacheOnly: Boolean = false
     ) {
-        val history = dailyHistory ?: dailyHistoryOrEmpty(symbol)
+        val history = dailyHistory.orEmpty()
         val dailySeries = ScoringBars.lastMonths(history, FALLBACK_MONTHS)
         // Use intraday for display (price, chart) if available, otherwise daily
         val displaySeries = intradaySeries.ifEmpty { dailySeries }
@@ -229,21 +234,35 @@ class WatchlistViewModel @Inject constructor(
         
         // Weeks, Months and Years score daily bars whatever the card shows (answer 11A).
         val holdingPeriod = settingsRepository.settingsFlow.first().holdingPeriod
-        val scoringSeries = if (ScoringBars.usesDailyBars(holdingPeriod)) {
-            ScoringBars.select(holdingPeriod, signalSeries, history)
+        val waitingForDaily = ScoringBars.usesDailyBars(holdingPeriod) && dailyHistory == null
+        val signal = if (waitingForDaily) {
+            null
         } else {
-            signalSeries
+            val scoringSeries = if (ScoringBars.usesDailyBars(holdingPeriod)) {
+                ScoringBars.select(holdingPeriod, signalSeries, history)
+            } else {
+                signalSeries
+            }
+            val scoringRange = if (scoringSeries === signalSeries) range else ScoringBars.scoringRange(holdingPeriod, range)
+            Log.d(TAG, "$symbol: display=${displaySeries.size}, signal=${scoringSeries.size} candles")
+            val overview = if (cacheOnly) {
+                null
+            } else {
+                when (val overviewResult = stockRepository.getStockOverview(symbol)) {
+                    is Result.Success -> overviewResult.data
+                    is Result.Error -> null
+                }
+            }
+            // The live pass may run Gemma (skipAiGeneration = false); the cache pass only reads cached AI scores.
+            signalsRepository.computeSignal(
+                symbol,
+                scoringSeries,
+                scoringRange,
+                overview,
+                skipAiGeneration = cacheOnly,
+                bandHistory = history.ifEmpty { null }
+            )
         }
-        val scoringRange = if (scoringSeries === signalSeries) range else ScoringBars.scoringRange(holdingPeriod, range)
-
-        Log.d(TAG, "$symbol: display=${displaySeries.size}, signal=${scoringSeries.size} candles")
-        val overview = when (val overviewResult = stockRepository.getStockOverview(symbol)) {
-            is Result.Success -> overviewResult.data
-            is Result.Error -> null
-        }
-        // Use skipAiGeneration=true to avoid blocking on LLM generation
-        // Watchlist will use cached AI scores or rule-based fallback for fast loading
-        val signal = signalsRepository.computeSignal(symbol, scoringSeries, scoringRange, overview, skipAiGeneration = false)
         
         val price = displaySeries.lastOrNull()?.close
         val prev = displaySeries.getOrNull(displaySeries.lastIndex - 1)
@@ -261,7 +280,8 @@ class WatchlistViewModel @Inject constructor(
             price = price,
             percentChange = percentChange,
             updatedAt = LocalDateTime.now(),
-            unusualMove = RangeBandCalculator.latestUnusualMove(history, latest)
+            unusualMove = RangeBandCalculator.latestUnusualMove(history, latest),
+            scorePending = waitingForDaily
         )
         marketData.update { current -> current + (symbol to updated) }
     }
@@ -289,7 +309,9 @@ data class WatchlistCardState(
     val percentChange: Double?,
     val updatedAt: LocalDateTime?,
     val aiGenerationState: AiGenerationState = AiGenerationState.IDLE,
-    val unusualMove: UnusualMove? = null
+    val unusualMove: UnusualMove? = null,
+    /** True while a Weeks/Months/Years score waits for the stock's daily bars; the card shows "Scoring…". */
+    val scorePending: Boolean = false
 )
 
 private data class WatchlistMarketData(
@@ -298,7 +320,8 @@ private data class WatchlistMarketData(
     val price: Double?,
     val percentChange: Double?,
     val updatedAt: LocalDateTime,
-    val unusualMove: UnusualMove? = null
+    val unusualMove: UnusualMove? = null,
+    val scorePending: Boolean
 )
 
 private fun WatchlistItemEntity.toDomain(): WatchlistItem {

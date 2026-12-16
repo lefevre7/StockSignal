@@ -262,7 +262,7 @@ class NotificationWindowRunner @Inject constructor(
                         break
                     }
                     Log.d(TAG, "   → Processing: ${item.symbol} (${item.companyName})")
-                    var itemScoring: Pair<List<PriceCandle>, ChartRange>? = null
+                    var itemScoring: ScoringInput? = null
                     try {
                         if (!item.alertEnabled) {
                             Log.d(TAG, "   ⏭️ ${item.symbol} - alerts disabled")
@@ -329,8 +329,8 @@ class NotificationWindowRunner @Inject constructor(
                             
                             // Weeks, Months and Years score daily bars (answer 11A). Otherwise, if intraday data
                             // doesn't have enough candles for signal computation (need 20+), fall back to daily data.
-                            val signalSeries = if (ScoringBars.usesDailyBars(settings.holdingPeriod)) {
-                                dailyScoringSeries(
+                            val dailyScoring = if (ScoringBars.usesDailyBars(settings.holdingPeriod)) {
+                                dailyScoring(
                                     symbol = item.symbol,
                                     series = series,
                                     period = settings.holdingPeriod,
@@ -338,6 +338,12 @@ class NotificationWindowRunner @Inject constructor(
                                     requestPacer = requestPacer,
                                     logList = diagnostics.watchlistDailyFetchTimes
                                 )
+                            } else {
+                                null
+                            }
+                            val bandHistory = dailyScoring?.history
+                            val signalSeries = if (dailyScoring != null) {
+                                dailyScoring.bars
                             } else if (series.size < MIN_CANDLES_FOR_SIGNAL) {
                                 Log.i(TAG, "   🔄 ${item.symbol}: Insufficient candles (${series.size}), fetching daily fallback")
                                 when (
@@ -368,7 +374,7 @@ class NotificationWindowRunner @Inject constructor(
                             } else {
                                 ScoringBars.scoringRange(settings.holdingPeriod, watchlistRange)
                             }
-                            if (signalSeries !== series) itemScoring = signalSeries to scoringRange
+                            if (signalSeries !== series) itemScoring = ScoringInput(signalSeries, scoringRange, bandHistory)
                             Log.d(TAG, "   🧮 ${item.symbol}: Computing signal with ${signalSeries.size} candles...")
                             val overview = loadOverviewCached(
                                 symbol = item.symbol,
@@ -386,7 +392,8 @@ class NotificationWindowRunner @Inject constructor(
                                     signalSeries,
                                     scoringRange,
                                     overview,
-                                    skipAiGeneration = true
+                                    skipAiGeneration = true,
+                                    bandHistory = bandHistory
                                 )
                             } else {
                                 try {
@@ -395,7 +402,8 @@ class NotificationWindowRunner @Inject constructor(
                                         signalSeries,
                                         scoringRange,
                                         overview,
-                                        skipAiGeneration = false
+                                        skipAiGeneration = false,
+                                        bandHistory = bandHistory
                                     )
                                 } catch (e: Exception) {
                                     Log.e(TAG, "   ❌ ${item.symbol}: AI scoring failed; retrying without AI", e)
@@ -409,7 +417,8 @@ class NotificationWindowRunner @Inject constructor(
                                         signalSeries,
                                         scoringRange,
                                         overview,
-                                        skipAiGeneration = true
+                                        skipAiGeneration = true,
+                                        bandHistory = bandHistory
                                     )
                                 }
                             }
@@ -607,8 +616,8 @@ class NotificationWindowRunner @Inject constructor(
 
                                 // Weeks, Months and Years score daily bars (answer 11A). Otherwise, if intraday
                                 // data doesn't have enough candles (need 20+), fall back to daily data.
-                                val signalSeries = if (ScoringBars.usesDailyBars(settings.holdingPeriod)) {
-                                    dailyScoringSeries(
+                                val moverDaily = if (ScoringBars.usesDailyBars(settings.holdingPeriod)) {
+                                    dailyScoring(
                                         symbol = mover.ticker,
                                         series = series,
                                         period = settings.holdingPeriod,
@@ -616,6 +625,12 @@ class NotificationWindowRunner @Inject constructor(
                                         requestPacer = requestPacer,
                                         logList = diagnostics.moversDailyFetchTimes
                                     )
+                                } else {
+                                    null
+                                }
+                                val moverBandHistory = moverDaily?.history
+                                val signalSeries = if (moverDaily != null) {
+                                    moverDaily.bars
                                 } else if (series.size < MIN_CANDLES_FOR_SIGNAL) {
                                     Log.d(TAG, "Market mover ${mover.ticker}: insufficient candles (${series.size}), fetching daily fallback")
                                     when (
@@ -659,7 +674,8 @@ class NotificationWindowRunner @Inject constructor(
                                         signalSeries,
                                         moverScoringRange,
                                         overview,
-                                        skipAiGeneration = true
+                                        skipAiGeneration = true,
+                                        bandHistory = moverBandHistory
                                     )
                                 } else {
                                     try {
@@ -668,7 +684,8 @@ class NotificationWindowRunner @Inject constructor(
                                             signalSeries,
                                             moverScoringRange,
                                             overview,
-                                            skipAiGeneration = false
+                                            skipAiGeneration = false,
+                                            bandHistory = moverBandHistory
                                         )
                                     } catch (e: Exception) {
                                         Log.e(TAG, "Market mover ${mover.ticker} AI scoring failed; retrying without AI", e)
@@ -682,7 +699,8 @@ class NotificationWindowRunner @Inject constructor(
                                             signalSeries,
                                             moverScoringRange,
                                             overview,
-                                            skipAiGeneration = true
+                                            skipAiGeneration = true,
+                                            bandHistory = moverBandHistory
                                         )
                                     }
                                 }
@@ -1171,35 +1189,59 @@ class NotificationWindowRunner @Inject constructor(
         return false
     }
 
+    /** Bars to score and the daily history behind their band, null when it couldn't be had (see [dailyScoring]). */
+    private data class DailyScoring(val bars: List<PriceCandle>, val history: List<PriceCandle>?)
+
+    /** What a watchlist item was scored on, reused for the score attached to its indicator alerts. */
+    private data class ScoringInput(
+        val bars: List<PriceCandle>,
+        val range: ChartRange,
+        val bandHistory: List<PriceCandle>?
+    )
+
     /**
-     * Daily bars to score for a daily-bar holding period (answer 11A): the fetched series cut to the
-     * holding period's window if it already covers it, otherwise the daily series for that window (24-hour
-     * cache, one request at most). Falls back to [series] if the daily fetch fails.
+     * Daily bars to score for a daily-bar holding period (answer 11A), with the five-year daily history behind
+     * the band, so background scores use the same bars and the same band as the screens: the history comes from
+     * the 24-hour cache the screens share, read without a request first and fetched (paced) only when missing or
+     * stale; the holding period's window is cut from it. If the history can't be had, [series] is scored on its
+     * own (cut to the window when it covers it).
      */
-    private suspend fun dailyScoringSeries(
+    private suspend fun dailyScoring(
         symbol: String,
         series: List<PriceCandle>,
         period: com.example.stocksignal.data.settings.HoldingPeriod,
         timingTracker: FetchTimingTracker,
         requestPacer: RequestPacer,
         logList: MutableList<String>
-    ): List<PriceCandle> {
-        if (ScoringBars.coversWindow(period, series)) return ScoringBars.select(period, series, series)
-        return when (
-            val daily = fetchDailyFallbackWithDiagnostics(
-                symbol = symbol,
-                range = ScoringBars.dailyFetchRange(period),
-                timingTracker = timingTracker,
-                requestPacer = requestPacer,
-                logList = logList
-            )
-        ) {
-            is StooqResult.Success -> ScoringBars.select(period, series, daily.data)
-            is StooqResult.Error -> {
-                Log.w(TAG, "   ❌ $symbol: daily bars for scoring failed, scoring the fetched series")
-                series
+    ): DailyScoring {
+        val history = if (ScoringBars.coversWindow(com.example.stocksignal.data.settings.HoldingPeriod.YEARS, series)) {
+            series
+        } else {
+            val cached = stockRepository.getFreshCachedSeries(symbol, ChartRange.FIVE_YEAR)
+            if (cached is StooqResult.Success) {
+                cached.data
+            } else {
+                when (
+                    val fetched = recordNetworkFetch(
+                        timingTracker = timingTracker,
+                        requestPacer = requestPacer,
+                        logList = logList,
+                        label = "${symbol}#daily"
+                    ) {
+                        stockRepository.getDailyHistory(symbol)
+                    }
+                ) {
+                    is StooqResult.Success -> fetched.data
+                    is StooqResult.Error -> {
+                        Log.w(TAG, "   ❌ $symbol: daily history for scoring failed, scoring the fetched series")
+                        emptyList()
+                    }
+                }
             }
         }
+        if (history.isNotEmpty()) return DailyScoring(ScoringBars.select(period, series, history), history)
+        val bars = if (ScoringBars.coversWindow(period, series)) ScoringBars.select(period, series, series) else series
+        return DailyScoring(bars, null)
     }
 
     private suspend fun fetchDailyFallbackWithDiagnostics(
@@ -1222,7 +1264,7 @@ class NotificationWindowRunner @Inject constructor(
     private suspend fun evaluateIndicatorAlerts(
         item: WatchlistItemEntity,
         holdingPeriod: com.example.stocksignal.data.settings.HoldingPeriod,
-        scoring: Pair<List<PriceCandle>, ChartRange>? = null,
+        scoring: ScoringInput?,
         now: LocalDateTime,
         candidates: MutableList<NotificationEvent>,
         timingTracker: FetchTimingTracker,
@@ -1264,13 +1306,18 @@ class NotificationWindowRunner @Inject constructor(
                     requestPacer = requestPacer,
                     logList = overviewLog
                 )
-                // The attached score uses the item's daily scoring bars when it has them (11A).
-                val signal = signalsRepository.computeSignal(
-                    item.symbol,
-                    scoring?.first ?: series,
-                    scoring?.second ?: range,
-                    overview
-                )
+                // The attached score uses the item's daily scoring bars and band history when it has them (11A).
+                val signal = if (scoring != null) {
+                    signalsRepository.computeSignal(
+                        item.symbol,
+                        scoring.bars,
+                        scoring.range,
+                        overview,
+                        bandHistory = scoring.bandHistory
+                    )
+                } else {
+                    signalsRepository.computeSignal(item.symbol, series, range, overview)
+                }
                 for (alert in rangeAlerts) {
                     val evaluation = IndicatorAlertEvaluator.evaluate(alert, series, holdingPeriod) ?: continue
                     if (!evaluation.crossed) continue

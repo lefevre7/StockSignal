@@ -132,6 +132,43 @@ class SignalsRepositoryTest {
         assertTrue(result.aiReasons.isEmpty())
     }
 
+    @Test
+    fun `too few candles means no signal, cached or computed`() = runTest {
+        val few = sampleCandles(LocalDateTime.of(2024, 3, 1, 12, 0), 3)
+        everySettings()
+        assertNull(repository.checkCachedSignal("MSFT", few, ChartRange.ONE_DAY))
+        assertNull(repository.computeSignal("MSFT", few, ChartRange.ONE_DAY, null))
+    }
+
+    @Test
+    fun `the band history reaches the rule score, cached or computed`() = runTest {
+        val start = LocalDateTime.of(2023, 1, 2, 0, 0)
+        val history = (0 until 700).map { i ->
+            val c = 100.0 * kotlin.math.exp(0.004 * kotlin.math.sin(i * 0.7) + if (i > 560) 0.03 * kotlin.math.sin(i * 1.3) else 0.0)
+            PriceCandle(start.plusDays(i.toLong()), c, c + 0.1, c - 0.1, c, 1_000_000L)
+        }
+        val window = history.takeLast(126)
+        everySettings()
+        val expected = requireNotNull(
+            com.example.stocksignal.domain.signal.SignalEngine.computeSignal(
+                window, ChartRange.SIX_MONTH, defaultSettings().holdingPeriod, bandHistory = history
+            )
+        )
+        val ai = AiScoreResult(score = 10, confidence = 20, summary = "s", reasons = emptyList())
+        coEvery { aiSignalScorer.checkCache(any(), any(), any()) } returns ai
+        coEvery { aiSignalScorer.score(any(), any(), any(), any(), any(), any()) } returns ai
+
+        val cached = requireNotNull(repository.checkCachedSignal("AMD", window, ChartRange.SIX_MONTH, history))
+        val computed = requireNotNull(repository.computeSignal("AMD", window, ChartRange.SIX_MONTH, null, bandHistory = history))
+        assertEquals(expected.score, cached.score)
+        assertEquals(expected.confidence, cached.confidence)
+        assertEquals(expected.reasons, computed.reasons)
+        assertEquals(10, computed.aiScore)
+
+        coEvery { aiSignalScorer.checkCache(any(), any(), any()) } returns null
+        assertNull(repository.checkCachedSignal("AMD", window, ChartRange.SIX_MONTH, history))
+    }
+
     private fun sampleEvent(time: LocalDateTime): GlobalSignalEventEntity {
         return GlobalSignalEventEntity(
             id = "evt_1",

@@ -217,7 +217,8 @@ class NotificationWindowRunnerTest {
             sampleCandles(now, 25)
         )
         coEvery { stockRepository.getStockOverview(any()) } returns StooqResult.Error(Exception("no overview"), "no overview")
-        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any()) } returns sampleSignal(now)
+        stubNoDailyHistory()
+        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any(), any()) } returns sampleSignal(now)
         coEvery { signalsRepository.isInCooldown(any(), any(), any()) } returns false
         coEvery { signalsRepository.recordEvent(any()) } just runs
         coEvery { notificationQueueProcessor.processCandidates(any(), any()) } just runs
@@ -225,7 +226,7 @@ class NotificationWindowRunnerTest {
         val result = buildRunner().run("win1", allowAiGeneration = false)
         assertEquals(NotificationWindowRunner.RunOutcome.SUCCESS, result)
         // With allowAiGeneration=false, AI is skipped
-        coVerify { signalsRepository.computeSignal(any(), any(), any(), any(), skipAiGeneration = true) }
+        coVerify { signalsRepository.computeSignal(any(), any(), any(), any(), skipAiGeneration = true, bandHistory = any()) }
     }
 
     // ============== Watchlist + market movers both enabled ==============
@@ -253,39 +254,82 @@ class NotificationWindowRunnerTest {
         every { backgroundRunPolicy.windowSkipReason(any(), any()) } returns null
         coEvery { watchlistRepository.getAll() } returns listOf(item)
         coEvery { stockRepository.getStockOverview(any()) } returns StooqResult.Error(Exception("no overview"), "no overview")
-        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any()) } returns sampleSignal(now)
+        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any(), any()) } returns sampleSignal(now)
         coEvery { signalsRepository.isInCooldown(any(), any(), any()) } returns false
         coEvery { signalsRepository.recordEvent(any()) } just runs
         coEvery { notificationQueueProcessor.processCandidates(any(), any()) } just runs
+        stubNoDailyHistory()
+    }
+
+    /** No cached five-year history and a failing fetch, unless a test says otherwise. */
+    private fun stubNoDailyHistory() {
+        coEvery { stockRepository.getFreshCachedSeries(any(), any()) } returns StooqResult.Error(Exception("no cache"), "no cache")
+        coEvery { stockRepository.getDailyHistory(any(), any()) } returns StooqResult.Error(Exception("blocked"), "blocked")
     }
 
     private fun dailyCandles(end: LocalDateTime, days: Int) =
         (days downTo 0).map { k -> PriceCandle(end.minusDays(k.toLong()), 100.0, 101.0, 99.0, 100.0 + k % 3, 1_000L) }
 
+    /** About five years of daily bars ending yesterday: what getDailyHistory returns. */
+    private fun fiveYears(now: LocalDateTime) = dailyCandles(now.minusDays(1), 1900)
+
     @Test
-    fun `months scores six months of daily bars instead of the intraday series`() = runTest {
+    fun `months scores six months of the five-year daily history, with that history's band`() = runTest {
         val now = LocalDateTime.now()
         stubWatchlistRun(now, HoldingPeriod.MONTHS)
         coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns StooqResult.Success(sampleCandles(now, 25))
-        coEvery { stockRepository.getDailySeriesFallback("AAPL.US", ChartRange.SIX_MONTH) } returns
-            StooqResult.Success(dailyCandles(now.minusDays(1), 300))
+        coEvery { stockRepository.getDailyHistory("AAPL.US", any()) } returns StooqResult.Success(fiveYears(now))
 
         assertEquals(NotificationWindowRunner.RunOutcome.SUCCESS, buildRunner().run("win1"))
 
-        coVerify { stockRepository.getDailySeriesFallback("AAPL.US", ChartRange.SIX_MONTH) }
+        coVerify { stockRepository.getDailyHistory("AAPL.US", any()) }
+        coVerify(exactly = 0) { stockRepository.getDailySeriesFallback(any(), any()) }
         coVerify {
             signalsRepository.computeSignal(
                 "AAPL.US",
                 match { RuleBasedSignalModel.isDailyBars(it) && it.size in 170..190 },
                 ChartRange.SIX_MONTH,
                 any(),
-                any()
+                any(),
+                match { it?.size == 1901 }
             )
         }
     }
 
     @Test
-    fun `daily bars that already cover the window are cut, not fetched again`() = runTest {
+    fun `a cached five-year history is used without a request`() = runTest {
+        val now = LocalDateTime.now()
+        stubWatchlistRun(now, HoldingPeriod.MONTHS)
+        coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns StooqResult.Success(sampleCandles(now, 25))
+        coEvery { stockRepository.getFreshCachedSeries("AAPL.US", ChartRange.FIVE_YEAR) } returns
+            StooqResult.Success(fiveYears(now))
+
+        buildRunner().run("win1")
+
+        coVerify(exactly = 0) { stockRepository.getDailyHistory(any(), any()) }
+        coVerify {
+            signalsRepository.computeSignal("AAPL.US", any(), ChartRange.SIX_MONTH, any(), any(), match { it?.size == 1901 })
+        }
+    }
+
+    @Test
+    fun `a five-year daily series is its own band history`() = runTest {
+        val now = LocalDateTime.now()
+        stubWatchlistRun(now, HoldingPeriod.MONTHS)
+        coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns
+            StooqResult.Success(dailyCandles(now.minusMinutes(1), 1900))
+
+        buildRunner().run("win1")
+
+        coVerify(exactly = 0) { stockRepository.getFreshCachedSeries(any(), ChartRange.FIVE_YEAR) }
+        coVerify(exactly = 0) { stockRepository.getDailyHistory(any(), any()) }
+        coVerify {
+            signalsRepository.computeSignal("AAPL.US", match { it.size in 170..190 }, ChartRange.SIX_MONTH, any(), any(), match { it?.size == 1901 })
+        }
+    }
+
+    @Test
+    fun `without a history, daily bars that cover the window are cut and scored alone`() = runTest {
         val now = LocalDateTime.now()
         stubWatchlistRun(now, HoldingPeriod.MONTHS)
         coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns
@@ -295,7 +339,7 @@ class NotificationWindowRunnerTest {
 
         coVerify(exactly = 0) { stockRepository.getDailySeriesFallback(any(), any()) }
         coVerify {
-            signalsRepository.computeSignal("AAPL.US", match { it.size in 170..190 }, ChartRange.SIX_MONTH, any(), any())
+            signalsRepository.computeSignal("AAPL.US", match { it.size in 170..190 }, ChartRange.SIX_MONTH, any(), any(), null)
         }
     }
 
@@ -305,12 +349,11 @@ class NotificationWindowRunnerTest {
         val intraday = sampleCandles(now, 25)
         stubWatchlistRun(now, HoldingPeriod.YEARS)
         coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns StooqResult.Success(intraday)
-        coEvery { stockRepository.getDailySeriesFallback("AAPL.US", ChartRange.FIVE_YEAR) } returns
-            StooqResult.Error(Exception("blocked"), "blocked")
 
         buildRunner().run("win1")
 
-        coVerify { signalsRepository.computeSignal("AAPL.US", intraday, ChartRange.ONE_DAY, any(), any()) }
+        coVerify { stockRepository.getDailyHistory("AAPL.US", any()) }
+        coVerify { signalsRepository.computeSignal("AAPL.US", intraday, ChartRange.ONE_DAY, any(), any(), null) }
     }
 
     @Test
@@ -323,7 +366,8 @@ class NotificationWindowRunnerTest {
         buildRunner().run("win1")
 
         coVerify(exactly = 0) { stockRepository.getDailySeriesFallback(any(), any()) }
-        coVerify { signalsRepository.computeSignal("AAPL.US", intraday, ChartRange.ONE_DAY, any(), any()) }
+        coVerify(exactly = 0) { stockRepository.getDailyHistory(any(), any()) }
+        coVerify { signalsRepository.computeSignal("AAPL.US", intraday, ChartRange.ONE_DAY, any(), any(), null) }
     }
 
     @Test
@@ -334,13 +378,12 @@ class NotificationWindowRunnerTest {
         )
         stubWatchlistRun(now, HoldingPeriod.MONTHS, eligibleItem().copy(indicatorAlertsJson = alerts))
         coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns StooqResult.Success(sampleCandles(now, 25))
-        coEvery { stockRepository.getDailySeriesFallback("AAPL.US", ChartRange.SIX_MONTH) } returns
-            StooqResult.Success(dailyCandles(now.minusDays(1), 300))
+        coEvery { stockRepository.getDailyHistory("AAPL.US", any()) } returns StooqResult.Success(fiveYears(now))
 
         buildRunner().run("win1")
 
         coVerify(exactly = 2) {
-            signalsRepository.computeSignal("AAPL.US", any(), ChartRange.SIX_MONTH, any(), any())
+            signalsRepository.computeSignal("AAPL.US", any(), ChartRange.SIX_MONTH, any(), any(), match { it?.size == 1901 })
         }
     }
 
@@ -359,15 +402,106 @@ class NotificationWindowRunnerTest {
             )
         )
         coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns StooqResult.Success(sampleCandles(now, 25))
-        coEvery { stockRepository.getDailySeriesFallback("NVDA.US", ChartRange.SIX_MONTH) } returns
-            StooqResult.Success(dailyCandles(now.minusDays(1), 300))
+        stubNoDailyHistory()
+        coEvery { stockRepository.getDailyHistory("NVDA.US", any()) } returns StooqResult.Success(fiveYears(now))
         coEvery { stockRepository.getStockOverview(any()) } returns StooqResult.Error(Exception("no overview"), "no overview")
-        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any()) } returns sampleSignal(now)
+        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any(), any()) } returns sampleSignal(now)
 
         buildRunner().run("win1")
 
         coVerify {
-            signalsRepository.computeSignal("NVDA.US", match { RuleBasedSignalModel.isDailyBars(it) }, ChartRange.SIX_MONTH, any(), any())
+            signalsRepository.computeSignal(
+                "NVDA.US", match { RuleBasedSignalModel.isDailyBars(it) }, ChartRange.SIX_MONTH, any(), any(), match { it?.size == 1901 }
+            )
+        }
+    }
+
+    @Test
+    fun `a failed AI score retries without AI, keeping the band history`() = runTest {
+        val now = LocalDateTime.now()
+        stubWatchlistRun(now, HoldingPeriod.MONTHS)
+        coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns StooqResult.Success(sampleCandles(now, 25))
+        coEvery { stockRepository.getDailyHistory("AAPL.US", any()) } returns StooqResult.Success(fiveYears(now))
+        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), false, any()) } throws IllegalStateException("gemma")
+
+        buildRunner().run("win1")
+
+        coVerify {
+            signalsRepository.computeSignal("AAPL.US", any(), ChartRange.SIX_MONTH, any(), true, match { it?.size == 1901 })
+        }
+    }
+
+    @Test
+    fun `indicator alerts on hours score the fetched series with no band history`() = runTest {
+        val now = LocalDateTime.now()
+        val intraday = sampleCandles(now, 25)
+        val alerts = IndicatorAlertJson.toJson(
+            listOf(IndicatorAlertSetting(IndicatorMetric.RSI_14, 30.0, AlertDirection.BELOW, enabled = true))
+        )
+        stubWatchlistRun(now, HoldingPeriod.HOURS, eligibleItem().copy(indicatorAlertsJson = alerts))
+        coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns StooqResult.Success(intraday)
+
+        buildRunner().run("win1")
+
+        coVerify { signalsRepository.computeSignal("AAPL.US", intraday, ChartRange.ONE_DAY, any(), any(), null) }
+        // The alert's attached score uses the alert's own series (1 month on Hours), still with no band history.
+        coVerify { signalsRepository.computeSignal("AAPL.US", any(), ChartRange.ONE_MONTH, any(), any(), null) }
+    }
+
+    private fun stubMoversRun(now: LocalDateTime, holdingPeriod: HoldingPeriod) {
+        every { settingsRepository.settingsFlow } returns flowOf(
+            settings(setOf(NotificationType.MARKET_MOVERS), holdingPeriod = holdingPeriod)
+        )
+        every { backgroundRunPolicy.windowSkipReason(any(), any()) } returns null
+        coEvery { watchlistRepository.getAll() } returns emptyList()
+        val mover = MarketMoverItem("NVDA.US", "Nvidia", null, 100.0, 5.0, 1, null, null)
+        coEvery { marketMoversRepository.getMarketMoversBatch(any(), any(), any()) } returns StooqResult.Success(
+            MarketMoversRepository.BatchSnapshots(
+                snapshots = mapOf(MarketMoverDirection.INCREASERS to MarketMoversSnapshot(listOf(mover), now, false, false)),
+                liveErrorMessage = null,
+                liveException = null
+            )
+        )
+        coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns StooqResult.Success(sampleCandles(now, 25))
+        stubNoDailyHistory()
+        coEvery { stockRepository.getDailyHistory("NVDA.US", any()) } returns StooqResult.Success(fiveYears(now))
+        coEvery { stockRepository.getStockOverview(any()) } returns StooqResult.Error(Exception("no overview"), "no overview")
+        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any(), any()) } returns sampleSignal(now)
+    }
+
+    @Test
+    fun `market movers on hours score their own bars with no band history`() = runTest {
+        val now = LocalDateTime.now()
+        stubMoversRun(now, HoldingPeriod.HOURS)
+
+        buildRunner().run("win1")
+
+        coVerify(exactly = 0) { stockRepository.getDailyHistory(any(), any()) }
+        coVerify { signalsRepository.computeSignal("NVDA.US", match { it.size == 25 }, any(), any(), any(), null) }
+    }
+
+    @Test
+    fun `market movers without AI keep the band history`() = runTest {
+        val now = LocalDateTime.now()
+        stubMoversRun(now, HoldingPeriod.MONTHS)
+
+        buildRunner().run("win1", allowAiGeneration = false)
+
+        coVerify {
+            signalsRepository.computeSignal("NVDA.US", any(), ChartRange.SIX_MONTH, any(), true, match { it?.size == 1901 })
+        }
+    }
+
+    @Test
+    fun `a market mover's failed AI score retries without AI, keeping the band history`() = runTest {
+        val now = LocalDateTime.now()
+        stubMoversRun(now, HoldingPeriod.MONTHS)
+        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), false, any()) } throws IllegalStateException("gemma")
+
+        buildRunner().run("win1")
+
+        coVerify {
+            signalsRepository.computeSignal("NVDA.US", any(), ChartRange.SIX_MONTH, any(), true, match { it?.size == 1901 })
         }
     }
 

@@ -342,8 +342,8 @@ flowchart TD
 ```
 
 - **Only fired rules count.** `SignalEngine` builds the score from the model's reasons, so a rule that
-  didn't fire is left out (not averaged in as zero), and the model's ATR "volatility scale" never reaches
-  the score. The return z-score rule fires on nearly every bar, so it drives most scores.
+  didn't fire is left out (not averaged in as zero). (The model's ATR "volatility scale", which never reached
+  the score, was removed on 2026-12-15.) The return z-score rule fires on nearly every bar, so it drives most scores.
 - **A Sell needs 3 of the 7 rules** (2026-12-15, the owner's answer 29B, every holding period). If the score
   is in the Sell range (≤ −30) but fewer than 3 rules score below zero, `SignalEngine.combine` holds it at −29,
   the edge of Hold (`MIN_SELL_AGREEMENT`, `holdBackSell`), and sets `SignalResult.sellHeldBack`; the detail
@@ -360,8 +360,10 @@ flowchart TD
   bars are detected from the candles (median gap ≥ 12 hours), so the 6M/1Y/5Y charts and the 6M daily
   fallback use the flipped reading and 10-minute bars keep the textbook one. RSI and the other rules are
   unchanged. **The big-move rule also reads the other way on daily bars** (2026-12-15, the owner's answer 28):
-  it measures today's log return against the stock's usual daily size from `RangeBandCalculator` (EWMA on
-  6M of daily bars, GARCH from about a year) and a big up day counts toward Sell, a big down day toward Buy
+  it measures today's log return against the stock's usual daily size from `RangeBandCalculator` (since
+  2026-12-15 from the 5-year daily history the band and the unusual-move chip use, whenever the caller passes it
+  and it ends on the scored bar, so the reason's "N× usual" matches the chip; otherwise from the scored bars:
+  EWMA under a year, GARCH from a year) and a big up day counts toward Sell, a big down day toward Buy
   (reason id `unusual_move_fade`; with under 61 daily closes it falls back to the rolling z-score, still
   faded). In the forecast lab's pre-registered round 3 (598 stocks never used before) this beat the textbook
   rule by +0.7% a year [+0.1, +1.5] when followed stock by stock; it still trailed simply holding by 0.2% a
@@ -421,9 +423,11 @@ and Months, the last 5 years for Years (`IndicatorConfig.useIntradayData()` deci
 from the 24-hour caches: the stock detail screen uses the 5-year history it loads for the band; watchlist
 cards use their 5-year daily history cut to the window (one request per stock per day, which also feeds
 their unusual-move chip; its last 6 months stand in when today's intraday series is short); background alerts, mover alerts and the score
-attached to indicator alerts reuse the fetched series when it already covers the window and otherwise
-fetch the daily series once (at most one extra request per stock per day). Until daily bars are
-available, or if they fail to load, the chart's own bars are scored as before. The detail screen labels
+attached to indicator alerts use the same 5-year history (read from the 24-hour cache without a request,
+fetched once only when missing or stale; a fetched 5-year daily series is used as is) and cut the window from
+it. Every caller also passes that history as the band behind the big-move rule and the confidence. Until the
+daily bars have loaded, the detail screen shows "Scoring on daily bars…" and new watchlist cards "Scoring…"
+instead of scoring other bars; if they fail to load, the chart's own bars are scored as before. The detail screen labels
 the score with the scored window ("Signal for 6M"). The holding period still sets the default chart range
 (Weeks → 1M, Months → 6M, Years → 5Y). `breakoutWindow` is defined but the breakout rule always uses 20 bars.
 
