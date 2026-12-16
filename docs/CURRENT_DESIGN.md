@@ -556,7 +556,7 @@ flowchart TD
 | Price series (daily) | 24 hours | Room (StockDetailCache) | Refreshed on demand |
 | Intraday candles (accumulated) | N/A | Room (IntradayDataCache) | **1 year rolling** |
 | Market movers | 10 minutes | Room (MarketMoversCache) | Refreshed on demand |
-| Stock overview + news | 24 hours | Room (StockOverviewCache) | Refreshed on demand |
+| Stock overview + news | 10 minutes | Room (StockOverviewCache) | Refreshed on demand |
 | AI signal cache | 10 minutes | In-memory (AiSignalScorer) | Per (ticker, range, lastCandle) |
 | Signal cooldown | 24 hours | Room (GlobalSignalEvent) | Per (ticker, tier) pair |
 | Campaign ID | App lifetime | In-memory | Single fetch |

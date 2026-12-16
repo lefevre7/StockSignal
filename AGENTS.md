@@ -6,6 +6,12 @@ Purpose: Architecture and workflow reference for contributors.
 - **Current Design (comprehensive):** `docs/CURRENT_DESIGN.md` — full architecture, 8 Mermaid diagrams (signal pipeline, scheduling, evaluation engine, AI scoring, data fetch, queuing state machine, user interaction, boot recovery), Room schema, settings reference, class index, test coverage, and delta from initial design.
 - **Stooq pacing investigation + fix:** `docs/CURRENT_DESIGN.md` §14.4-14.5 — March 31, 2026 findings on background Stooq blocking, duplicated traffic sources, and the implemented queueing/blocking fix.
 - **Initial Design Spec:** `docs/INITIAL_DESIGN.md` — original product requirements and UI/UX specifications.
+- **Data providers, paper trading, Gemma 4 E2B (planned 2026-12-16):** `docs/DATA_PROVIDERS.md` — the owner's decisions
+  for replacing Stooq with Alpaca (prices, paper trading, autopilot) and Finnhub (company data, news, earnings,
+  analysts, insiders), the Stooq-import fallback, symbol migration and the Gemma 4 E2B swap. Not built yet; until it is,
+  `CURRENT_DESIGN.md` describes the Stooq app. Read-only key check: `python3 -I tools/provider_key_test.py`.
+- **Signals beyond price (2026-12-16):** `docs/SIGNAL_EVIDENCE.md` — research evidence, the forecast lab's pre-registered
+  tests (lab `PREREGISTRATION.md` §13) and the rule that a signal enters the score only after passing them.
 
 ## Architecture Overview
 - UI: Jetpack Compose screens with ViewModels and Compose Navigation (single-activity).
@@ -27,7 +33,7 @@ Purpose: Architecture and workflow reference for contributors.
 ## Caching Summary
 - Price series: intraday TTL 10 minutes, daily TTL 24 hours; intraday history retained 1 year.
 - Market movers: TTL 10 minutes.
-- Overview/fundamentals: TTL 24 hours.
+- Overview/fundamentals: TTL 10 minutes (`StockRepository.isOverviewStale`; the owner chose to keep 10 minutes on 2026-12-16).
 
 ## Test Coverage Status (as of current session)
 
@@ -629,6 +635,9 @@ From the code review of `b2877c3` (the owner's answers 1A and 2A); lab evidence 
   plan (13A): the unusual move lives in the score, so score-based alerts carry it.
 - **Band constants:** fixed. Refitting them every year was 0.4–0.5% better than never refitting over
   2011–2026 (forecast lab `scripts/refit_test.py`), under the 1% bar set beforehand.
+
+## Owner reminders
+- **Cloud AI option (asked 2026-12-16, answer 84):** phones that can't run Gemma 4 E2B will get a cloud AI option later. Not built yet; remind the owner when the Gemma 4 E2B swap lands and at each phase review.
 
 ## Original Open TODOs
 - Stock detail follow action placeholder in `app/src/main/java/com/example/stocksignal/ui/stockdetail/StockDetailScreen.kt`.
