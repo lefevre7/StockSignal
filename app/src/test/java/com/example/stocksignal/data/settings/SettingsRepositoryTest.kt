@@ -63,6 +63,7 @@ class SettingsRepositoryTest {
         assertEquals(ChartRange.SIX_MONTH, settings.selectedChartRange)
         assertEquals(false, settings.immediatePostsEnabled)
         assertEquals(true, settings.offlineTranslationEnabled)
+        assertEquals(true, settings.aiThinkingEnabled)
         assertEquals(false, settings.onboardingCompleted)
         assertEquals(HoldingPeriod.MONTHS, settings.holdingPeriod)
         assertFalse(repository.isOfflineTranslationPreferenceSet())
@@ -96,6 +97,7 @@ class SettingsRepositoryTest {
         repository.setSelectedChartRange(ChartRange.ONE_MONTH)
         repository.setImmediatePostsEnabled(true)
         repository.setOfflineTranslationEnabled(false)
+        repository.setAiThinkingEnabled(false)
         repository.setOnboardingCompleted(true)
         repository.setHoldingPeriod(HoldingPeriod.YEARS)
         repository.setLastRobotsTxtCheckDate(robotsDate)
@@ -113,6 +115,7 @@ class SettingsRepositoryTest {
         assertEquals(ChartRange.FIVE_YEAR, settings.selectedChartRange)
         assertEquals(true, settings.immediatePostsEnabled)
         assertEquals(false, settings.offlineTranslationEnabled)
+        assertEquals(false, settings.aiThinkingEnabled)
         assertEquals(true, settings.onboardingCompleted)
         assertEquals(HoldingPeriod.YEARS, settings.holdingPeriod)
         assertTrue(repository.isOfflineTranslationPreferenceSet())
@@ -142,6 +145,19 @@ class SettingsRepositoryTest {
         assertEquals(ChartRange.SIX_MONTH, settings.selectedChartRange)
         assertEquals(HoldingPeriod.MONTHS, settings.holdingPeriod)
         assertEquals(3, settings.scheduleWindows.size)
+    }
+
+    @Test
+    fun `ai thinking setter passes a store failure on`() = runTest {
+        val failing = object : DataStore<Preferences> {
+            override val data = createStore("failing").data
+            override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences {
+                throw java.io.IOException("disk full")
+            }
+        }
+        val repository = SettingsRepository(failing)
+        val error = runCatching { repository.setAiThinkingEnabled(true) }.exceptionOrNull()
+        assertEquals("disk full", error?.message)
     }
 
     private fun createStore(name: String): DataStore<Preferences> {

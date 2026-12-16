@@ -87,7 +87,6 @@ class StockDetailViewModelTest {
     private var onWifi = true
     private var enoughStorage = true
     private var downloadSucceeds = true
-    private var assetPackSucceeds = false
 
     @Before
     fun setUp() {
@@ -163,12 +162,6 @@ class StockDetailViewModelTest {
             } else {
                 false
             }
-        }
-        coEvery { translationService.tryFetchLocalModelFromAssetPack() } answers {
-            if (assetPackSucceeds) {
-                localModelUsable = true
-            }
-            assetPackSucceeds
         }
         coEvery { translationService.translateWithLocalModel(any()) } answers {
             "Translated: ${firstArg<String>()}"

@@ -64,7 +64,6 @@ android {
             excludes += "/META-INF/LICENSE-notice.md"
         }
     }
-    assetPacks += listOf(":gemma3_1b_model")
 }
 
 dependencies {
@@ -127,8 +126,6 @@ dependencies {
     implementation(libs.tflite)
     implementation(libs.tflite.gpu)
     implementation(libs.tflite.support)
-    // Play Asset Delivery for offline model fallback
-    implementation(libs.play.asset.delivery)
     
     // Core library desugaring for Java 8+ APIs on older Android versions
     coreLibraryDesugaring(libs.desugar.jdk.libs)
@@ -268,12 +265,14 @@ tasks.named("check") {
     dependsOn(mergedDebugCoverageVerification)
 }
 
-// Updated to Gemma-3 1B for better translation quality
-val localModelFile = rootProject.file("gemma3-1b-it-int4.litertlm")
-val localModelDevicePath = "files/llm/${localModelFile.name}"
-val localModelTempPath = "/data/local/tmp/${localModelFile.name}"
-val localModelAssetDir = rootProject.file("gemma3_1b_model/src/main/assets")
-val localModelAssetFile = rootProject.file("gemma3_1b_model/src/main/assets/${localModelFile.name}")
+// On-device AI model for instrumented tests. Gemma 4 E2B is 2.6 GB, so it is pushed only when asked:
+//   ./gradlew pushAiModel -PaiModelPath=/path/to/gemma-4-E2B-it.litertlm
+// or add -PpushAiModel to connectedDebugAndroidTest (the file defaults to the repo root, which git ignores).
+// Otherwise the app downloads it itself (pinned size and SHA-256, LocalModelSpec.GEMMA_4_E2B).
+val aiModelFileName = "gemma-4-E2B-it.litertlm"
+val aiModelFile = (findProperty("aiModelPath") as String?)?.let { file(it) } ?: rootProject.file(aiModelFileName)
+val aiModelDevicePath = "files/llm/$aiModelFileName"
+val aiModelTempPath = "/data/local/tmp/$aiModelFileName"
 val appPackageName = "com.example.stocksignal"
 val adbExecutable = run {
     val propsFile = rootProject.file("local.properties")
@@ -306,74 +305,40 @@ fun execForOutput(vararg args: String): Pair<Int, String> {
     return result.exitValue to output.toString().trim()
 }
 
-tasks.register("pushLocalTranslationModel") {
+tasks.register("pushAiModel") {
     group = "verification"
-    description = "Pushes the repo-root LLM model into app files before instrumentation tests."
+    description = "Pushes the Gemma 4 E2B model into the app's files for instrumented tests (opt-in)."
     dependsOn("installDebug")
     doLast {
-        if (!localModelFile.exists()) {
+        if (!aiModelFile.exists()) {
             throw GradleException(
-                    "Local model file not found at ${localModelFile.absolutePath}. " +
-                    "Place gemma3-1b-it-int4.litertlm at repo root or let the app download it."
+                "AI model not found at ${aiModelFile.absolutePath}. " +
+                    "Pass -PaiModelPath=/path/to/$aiModelFileName or let the app download it."
             )
         }
-        val localModelExpectedBytes = localModelFile.length()
-
-        if (!localModelAssetDir.exists() && !localModelAssetDir.mkdirs()) {
-            throw GradleException(
-                "Failed to create asset pack directory at ${localModelAssetDir.absolutePath}."
-            )
-        }
-        val assetSize = localModelAssetFile.takeIf { it.exists() }?.length()
-        if (assetSize != localModelExpectedBytes) {
-            copy {
-                from(localModelFile)
-                into(localModelAssetDir)
-            }
-            logger.lifecycle(
-                "Copied local model into asset pack at ${localModelAssetFile.absolutePath}."
-            )
-        }
-
+        val expectedBytes = aiModelFile.length()
         val (lsExit, lsOutput) = execForOutput(
-            adbExecutable,
-            "shell",
-            "run-as",
-            appPackageName,
-            "ls",
-            "-l",
-            localModelDevicePath
+            adbExecutable, "shell", "run-as", appPackageName, "ls", "-l", aiModelDevicePath
         )
         if (lsExit == 0) {
             val line = lsOutput.lineSequence().lastOrNull().orEmpty()
             val size = line.split(Regex("\\s+")).getOrNull(4)?.toLongOrNull()
-            if (size == localModelExpectedBytes) {
-                logger.lifecycle(
-                    "Local model already present on device at $localModelDevicePath ($size bytes)."
-                )
+            if (size == expectedBytes) {
+                logger.lifecycle("AI model already on the device at $aiModelDevicePath ($size bytes).")
                 return@doLast
             }
-            logger.lifecycle(
-                "Local model present but size mismatch (${size ?: "unknown"} bytes). Re-pushing."
-            )
+            logger.lifecycle("AI model on the device has ${size ?: "unknown"} bytes; pushing again.")
         }
-
         exec { commandLine(adbExecutable, "shell", "run-as", appPackageName, "mkdir", "-p", "files/llm") }
-        exec { commandLine(adbExecutable, "push", localModelFile.absolutePath, localModelTempPath) }
+        exec { commandLine(adbExecutable, "push", aiModelFile.absolutePath, aiModelTempPath) }
         exec {
-            commandLine(
-                adbExecutable,
-                "shell",
-                "run-as",
-                appPackageName,
-                "cp",
-                localModelTempPath,
-                localModelDevicePath
-            )
+            commandLine(adbExecutable, "shell", "run-as", appPackageName, "cp", aiModelTempPath, aiModelDevicePath)
         }
-        exec { commandLine(adbExecutable, "shell", "rm", "-f", localModelTempPath) }
+        exec { commandLine(adbExecutable, "shell", "rm", "-f", aiModelTempPath) }
     }
 }
 
-tasks.matching { it.name == "connectedDebugAndroidTest" }
-    .configureEach { dependsOn("pushLocalTranslationModel") }
+if (hasProperty("pushAiModel")) {
+    tasks.matching { it.name == "connectedDebugAndroidTest" }
+        .configureEach { dependsOn("pushAiModel") }
+}

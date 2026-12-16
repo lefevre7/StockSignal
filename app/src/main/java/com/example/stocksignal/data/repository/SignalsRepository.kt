@@ -120,7 +120,8 @@ class SignalsRepository @Inject constructor(
             holdingPeriod = settings.holdingPeriod,
             ruleSignal = base,
             overview = overview,
-            cacheOnly = skipAiGeneration
+            cacheOnly = skipAiGeneration,
+            enableThinking = settings.aiThinkingEnabled
         )
         return if (aiResult != null) {
             Log.d(TAG, "[$ticker] AI scoring successful: score=${aiResult.score}, confidence=${aiResult.confidence}")
@@ -159,7 +160,8 @@ class SignalsRepository @Inject constructor(
                 holdingPeriod = settings.holdingPeriod,
                 ruleSignal = result,
                 overview = overview,
-                cacheOnly = skipAiGeneration
+                cacheOnly = skipAiGeneration,
+                enableThinking = settings.aiThinkingEnabled
             )
             val merged = if (aiResult != null) {
                 result.copy(

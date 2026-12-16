@@ -262,15 +262,27 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun deleteOfflineTranslationModel() {
+    fun deleteAiModel() {
         viewModelScope.launch {
             val success = withContext(Dispatchers.IO) {
                 translationService.deleteLocalModel()
             }
             if (!success) {
-                _errorMessage.value = "Failed to delete offline translation model."
+                _errorMessage.value = "Failed to delete the AI model."
             } else {
-                Log.i(TAG, "Offline translation model deleted.")
+                Log.i(TAG, "AI model deleted.")
+            }
+        }
+    }
+
+    fun setAiThinkingEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            try {
+                settingsRepository.setAiThinkingEnabled(enabled)
+                _errorMessage.value = null
+            } catch (e: Exception) {
+                Log.e(TAG, "Error setting AI thinking enabled to $enabled", e)
+                _errorMessage.value = "Failed to save the thinking setting: ${e.message}"
             }
         }
     }
@@ -584,7 +596,7 @@ class SettingsViewModel @Inject constructor(
         } else {
             "Not downloaded"
         }
-        return Pair("Gemma 3 1B int4", size)
+        return Pair(translationService.getLocalModelLabel(), size)
     }
 
     fun isModelDownloaded(): Boolean {

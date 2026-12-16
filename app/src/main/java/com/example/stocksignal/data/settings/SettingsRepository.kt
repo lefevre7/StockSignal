@@ -155,6 +155,17 @@ class SettingsRepository @Inject constructor(
         }
     }
 
+    suspend fun setAiThinkingEnabled(enabled: Boolean) {
+        try {
+            dataStore.edit { prefs ->
+                prefs[SettingsKeys.aiThinkingEnabled] = enabled
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error setting AI thinking enabled: $enabled", e)
+            throw e
+        }
+    }
+
     suspend fun setOnboardingCompleted(completed: Boolean) {
         try {
             dataStore.edit { prefs ->
@@ -251,6 +262,7 @@ class SettingsRepository @Inject constructor(
         val immediatePostsEnabled = this[SettingsKeys.immediatePostsEnabled] ?: false
         val offlineTranslationEnabled = this[SettingsKeys.offlineTranslationEnabled] ?: true
         val onboardingCompleted = this[SettingsKeys.onboardingCompleted] ?: false
+        val aiThinkingEnabled = this[SettingsKeys.aiThinkingEnabled] ?: true
 
         return AppSettings(
             frequency = frequency,
@@ -264,7 +276,8 @@ class SettingsRepository @Inject constructor(
             immediatePostsEnabled = immediatePostsEnabled,
             offlineTranslationEnabled = offlineTranslationEnabled,
             onboardingCompleted = onboardingCompleted,
-            holdingPeriod = holdingPeriod
+            holdingPeriod = holdingPeriod,
+            aiThinkingEnabled = aiThinkingEnabled
         )
     }
 
@@ -365,5 +378,6 @@ private object SettingsKeys {
     val offlineTranslationEnabled = booleanPreferencesKey("offline_translation_enabled")
     val onboardingCompleted = booleanPreferencesKey("onboarding_completed")
     val holdingPeriod = stringPreferencesKey("holding_period")
+    val aiThinkingEnabled = booleanPreferencesKey("ai_thinking_enabled")
     val lastRobotsTxtCheckDate = stringPreferencesKey("last_robots_txt_check_date")
 }

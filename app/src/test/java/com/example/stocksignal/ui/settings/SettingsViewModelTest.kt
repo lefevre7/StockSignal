@@ -106,6 +106,9 @@ class SettingsViewModelTest {
         coEvery { settingsRepository.setOfflineTranslationEnabled(any()) } answers {
             settingsFlow.value = settingsFlow.value.copy(offlineTranslationEnabled = firstArg())
         }
+        coEvery { settingsRepository.setAiThinkingEnabled(any()) } answers {
+            settingsFlow.value = settingsFlow.value.copy(aiThinkingEnabled = firstArg())
+        }
 
         coEvery { notificationScheduler.schedule(any(), any()) } just runs
         coEvery { notificationTestSender.sendTestNotification() } returns 7
@@ -249,6 +252,7 @@ class SettingsViewModelTest {
         try {
             every { translationService.getLocalModelFilePath() } returns tempFile.absolutePath
             every { translationService.deleteLocalModel() } returns false
+            every { translationService.getLocalModelLabel() } returns "Gemma 4 E2B"
             coEvery { translationService.downloadLocalModel(any()) } answers {
                 firstArg<(Int) -> Unit>().invoke(25)
                 firstArg<(Int) -> Unit>().invoke(100)
@@ -259,7 +263,7 @@ class SettingsViewModelTest {
             advanceUntilIdle()
 
             assertTrue(viewModel.isModelDownloaded())
-            assertEquals("Gemma 3 1B int4", viewModel.getModelInfo().first)
+            assertEquals("Gemma 4 E2B", viewModel.getModelInfo().first)
             assertTrue(viewModel.getModelInfo().second.endsWith("MB"))
 
             viewModel.downloadModel()
@@ -268,16 +272,46 @@ class SettingsViewModelTest {
             assertFalse(viewModel.uiState.value.isDownloadingModel)
             assertNull(viewModel.uiState.value.modelDownloadProgress)
 
-            viewModel.deleteOfflineTranslationModel()
+            viewModel.deleteAiModel()
             advanceUntilIdle()
             waitUntil { viewModel.uiState.value.errorMessage != null }
             assertEquals(
-                "Failed to delete offline translation model.",
+                "Failed to delete the AI model.",
                 viewModel.uiState.value.errorMessage
             )
         } finally {
             tempFile.delete()
         }
+    }
+
+    @Test
+    fun `ai thinking switch saves the choice and reports a failure`() = runTest(mainDispatcherRule.dispatcher) {
+        val viewModel = createViewModel()
+        startUiStateCollection(viewModel)
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.settings.aiThinkingEnabled)
+
+        viewModel.setAiThinkingEnabled(false)
+        advanceUntilIdle()
+        waitUntil { !viewModel.uiState.value.settings.aiThinkingEnabled }
+        coVerify { settingsRepository.setAiThinkingEnabled(false) }
+
+        coEvery { settingsRepository.setAiThinkingEnabled(any()) } throws IllegalStateException("disk full")
+        viewModel.setAiThinkingEnabled(true)
+        advanceUntilIdle()
+        waitUntil { viewModel.uiState.value.errorMessage != null }
+        assertEquals("Failed to save the thinking setting: disk full", viewModel.uiState.value.errorMessage)
+    }
+
+    @Test
+    fun `deleting the ai model succeeds quietly`() = runTest(mainDispatcherRule.dispatcher) {
+        val viewModel = createViewModel()
+        startUiStateCollection(viewModel)
+        advanceUntilIdle()
+        viewModel.deleteAiModel()
+        advanceUntilIdle()
+        io.mockk.verify { translationService.deleteLocalModel() }
+        assertNull(viewModel.uiState.value.errorMessage)
     }
 
     @Test

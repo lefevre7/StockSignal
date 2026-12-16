@@ -102,7 +102,7 @@ class SignalsRepositoryTest {
             summary = "Momentum is positive. Volatility is moderate. News tone is constructive.",
             reasons = aiReasons
         )
-        coEvery { aiSignalScorer.score(any(), any(), any(), any(), any(), any()) } returns aiResult
+        coEvery { aiSignalScorer.score(any(), any(), any(), any(), any(), any(), any(), any()) } returns aiResult
 
         val result = repository.computeSignal("AAPL", candles, ChartRange.ONE_DAY, null)
 
@@ -121,7 +121,7 @@ class SignalsRepositoryTest {
         val now = LocalDateTime.of(2024, 3, 1, 12, 0)
         val candles = sampleCandles(now, 30)
         everySettings()
-        coEvery { aiSignalScorer.score(any(), any(), any(), any(), any(), any()) } returns null
+        coEvery { aiSignalScorer.score(any(), any(), any(), any(), any(), any(), any(), any()) } returns null
 
         val result = repository.computeSignal("MSFT", candles, ChartRange.ONE_DAY, null)
 
@@ -156,7 +156,7 @@ class SignalsRepositoryTest {
         )
         val ai = AiScoreResult(score = 10, confidence = 20, summary = "s", reasons = emptyList())
         coEvery { aiSignalScorer.checkCache(any(), any(), any()) } returns ai
-        coEvery { aiSignalScorer.score(any(), any(), any(), any(), any(), any()) } returns ai
+        coEvery { aiSignalScorer.score(any(), any(), any(), any(), any(), any(), any(), any()) } returns ai
 
         val cached = requireNotNull(repository.checkCachedSignal("AMD", window, ChartRange.SIX_MONTH, history))
         val computed = requireNotNull(repository.computeSignal("AMD", window, ChartRange.SIX_MONTH, null, bandHistory = history))

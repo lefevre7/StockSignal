@@ -74,5 +74,7 @@ data class AppSettings(
     val immediatePostsEnabled: Boolean,
     val offlineTranslationEnabled: Boolean,
     val onboardingCompleted: Boolean,
-    val holdingPeriod: HoldingPeriod
+    val holdingPeriod: HoldingPeriod,
+    /** Gemma 4 lets the AI score reason before answering: more careful, about 30 s slower per score (answer 83C). */
+    val aiThinkingEnabled: Boolean = true
 )

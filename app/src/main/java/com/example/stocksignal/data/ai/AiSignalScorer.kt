@@ -39,7 +39,8 @@ class AiSignalScorer @Inject constructor(
         holdingPeriod: HoldingPeriod,
         ruleSignal: SignalResult,
         overview: StockOverview?,
-        cacheOnly: Boolean = false
+        cacheOnly: Boolean = false,
+        enableThinking: Boolean = false
     ): AiScoreResult? {
         if (candles.isEmpty()) return null
         val sortedCandles = candles.sortedBy { it.time }
@@ -64,7 +65,7 @@ class AiSignalScorer @Inject constructor(
         val prompt = buildPrompt(ticker, sortedCandles, range, holdingPeriod, ruleSignal, overview)
         return try {
             val result = withTimeout(AI_TIMEOUT_MS) {
-                generateWithRetry(prompt)
+                generateWithRetry(prompt, enableThinking)
             }
             if (result != null) {
                 Log.d(TAG, "[$ticker] AI scoring complete: score=${result.score}, confidence=${result.confidence}")
@@ -82,12 +83,12 @@ class AiSignalScorer @Inject constructor(
         }
     }
 
-    private suspend fun generateWithRetry(prompt: String): AiScoreResult? {
+    private suspend fun generateWithRetry(prompt: String, enableThinking: Boolean): AiScoreResult? {
         var lastError: String? = null
         repeat(MAX_ATTEMPTS) { attempt ->
             Log.d(TAG, "LLM attempt ${attempt + 1}/$MAX_ATTEMPTS")
             val promptToSend = if (attempt == 0) prompt else buildRetryPrompt(prompt, lastError)
-            val raw = generateResponse(promptToSend)
+            val raw = generateResponse(promptToSend, enableThinking)
             if (!raw.isNullOrBlank()) {
                 Log.d(TAG, "LLM response received: ${raw.length} chars")
                 val parsed = parseAiResult(raw)
@@ -106,7 +107,11 @@ class AiSignalScorer @Inject constructor(
         return null
     }
 
-    private suspend fun generateResponse(prompt: String): String? {
+    /**
+     * With thinking on, Gemma 4's reasoning counts toward the answer budget, so it gets [THINKING_OUTPUT_TOKENS]
+     * (the prompt is cut to fit the rest of the 4,096-token limit); otherwise [ANSWER_OUTPUT_TOKENS].
+     */
+    private suspend fun generateResponse(prompt: String, enableThinking: Boolean): String? {
         Log.d(TAG, "=== LLM REQUEST ===")
         Log.d(TAG, "Prompt length: ${prompt.length} chars")
         Log.d(TAG, "Sampling params: temp=$AI_TEMPERATURE, topK=$AI_TOP_K, topP=$AI_TOP_P")
@@ -118,7 +123,9 @@ class AiSignalScorer @Inject constructor(
             prompt = prompt,
             temperature = AI_TEMPERATURE,
             topK = AI_TOP_K,
-            topP = AI_TOP_P
+            topP = AI_TOP_P,
+            enableThinking = enableThinking,
+            maxOutputTokens = if (enableThinking) THINKING_OUTPUT_TOKENS else ANSWER_OUTPUT_TOKENS
         )
         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000
         if (!local.isNullOrBlank()) {
@@ -537,6 +544,8 @@ class AiSignalScorer @Inject constructor(
         private const val AI_TEMPERATURE = 0.0f
         private const val AI_TOP_K = 20
         private const val AI_TOP_P = 0.9f
+        internal const val ANSWER_OUTPUT_TOKENS = 512
+        internal const val THINKING_OUTPUT_TOKENS = 1536
         private const val MAX_NEWS_ITEMS = 10
         private const val RECENT_CANDLE_COUNT = 20
         private const val LOW_MEMORY_CANDLE_COUNT = 5

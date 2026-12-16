@@ -66,7 +66,7 @@ class AiSignalScorerTest {
         val scorer = AiSignalScorer(translationService, createMockContext())
         val promptSlot = slot<String>()
         coEvery {
-            translationService.generateLocalResponse(capture(promptSlot), any(), any(), any())
+            translationService.generateLocalResponse(capture(promptSlot), any(), any(), any(), any(), any())
         } returns validJson()
 
         val result = scorer.score(
@@ -91,11 +91,43 @@ class AiSignalScorerTest {
     }
 
     @Test
+    fun `thinking gets the larger answer budget`() = runTest {
+        val translationService = mockk<NewsTranslationService>()
+        val scorer = AiSignalScorer(translationService, createMockContext())
+        val thinking = mutableListOf<Boolean>()
+        val budgets = mutableListOf<Int?>()
+        coEvery {
+            translationService.generateLocalResponse(any(), any(), any(), any(), capture(thinking), captureNullable(budgets))
+        } returns validJson()
+
+        scorer.score(
+            ticker = "AI_THINKING_ON",
+            candles = sampleCandles(LocalDateTime.of(2024, 2, 1, 9, 30), 30),
+            range = ChartRange.ONE_DAY,
+            holdingPeriod = HoldingPeriod.DAYS,
+            ruleSignal = sampleRuleSignal(LocalDateTime.of(2024, 2, 1, 10, 0)),
+            overview = sampleOverview(),
+            enableThinking = true
+        )
+        scorer.score(
+            ticker = "AI_THINKING_OFF",
+            candles = sampleCandles(LocalDateTime.of(2024, 3, 1, 9, 30), 30),
+            range = ChartRange.ONE_DAY,
+            holdingPeriod = HoldingPeriod.DAYS,
+            ruleSignal = sampleRuleSignal(LocalDateTime.of(2024, 3, 1, 10, 0)),
+            overview = sampleOverview()
+        )
+
+        assertEquals(listOf(true, false), thinking)
+        assertEquals(listOf<Int?>(AiSignalScorer.THINKING_OUTPUT_TOKENS, AiSignalScorer.ANSWER_OUTPUT_TOKENS), budgets)
+    }
+
+    @Test
     fun `score retries on invalid json then succeeds`() = runTest {
         val translationService = mockk<NewsTranslationService>()
         val scorer = AiSignalScorer(translationService, createMockContext())
         coEvery {
-            translationService.generateLocalResponse(any(), any(), any(), any())
+            translationService.generateLocalResponse(any(), any(), any(), any(), any(), any())
         } returnsMany listOf("not json", validJson())
 
         val result = scorer.score(
@@ -108,7 +140,7 @@ class AiSignalScorerTest {
         )
 
         assertNotNull(result)
-        coVerify(exactly = 2) { translationService.generateLocalResponse(any(), any(), any(), any()) }
+        coVerify(exactly = 2) { translationService.generateLocalResponse(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
@@ -116,7 +148,7 @@ class AiSignalScorerTest {
         val translationService = mockk<NewsTranslationService>()
         val scorer = AiSignalScorer(translationService, createMockContext())
         coEvery {
-            translationService.generateLocalResponse(any(), any(), any(), any())
+            translationService.generateLocalResponse(any(), any(), any(), any(), any(), any())
         } returnsMany listOf("bad", "still bad")
 
         val result = scorer.score(
@@ -129,14 +161,14 @@ class AiSignalScorerTest {
         )
 
         assertNull(result)
-        coVerify(exactly = 2) { translationService.generateLocalResponse(any(), any(), any(), any()) }
+        coVerify(exactly = 2) { translationService.generateLocalResponse(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
     fun `score caches results for identical inputs`() = runTest {
         val translationService = mockk<NewsTranslationService>()
         val scorer = AiSignalScorer(translationService, createMockContext())
-        coEvery { translationService.generateLocalResponse(any(), any(), any(), any()) } returns validJson()
+        coEvery { translationService.generateLocalResponse(any(), any(), any(), any(), any(), any()) } returns validJson()
 
         val candles = sampleCandles(LocalDateTime.of(2024, 1, 4, 9, 30), 30)
         val ruleSignal = sampleRuleSignal(LocalDateTime.of(2024, 1, 4, 10, 0))
@@ -160,7 +192,7 @@ class AiSignalScorerTest {
 
         assertNotNull(first)
         assertNotNull(second)
-        coVerify(exactly = 1) { translationService.generateLocalResponse(any(), any(), any(), any()) }
+        coVerify(exactly = 1) { translationService.generateLocalResponse(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
@@ -168,7 +200,7 @@ class AiSignalScorerTest {
         val translationService = mockk<NewsTranslationService>()
         val scorer = AiSignalScorer(translationService, createMockContext())
         val raw = "Here you go:\\n```json\\n${validJson()}\\n```"
-        coEvery { translationService.generateLocalResponse(any(), any(), any(), any()) } returns raw
+        coEvery { translationService.generateLocalResponse(any(), any(), any(), any(), any(), any()) } returns raw
 
         val result = scorer.score(
             ticker = "AI_FENCE_TEST",

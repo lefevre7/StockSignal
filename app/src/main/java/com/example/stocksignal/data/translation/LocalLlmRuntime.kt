@@ -10,6 +10,7 @@ import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.ThinkingConfig
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import kotlinx.coroutines.sync.Mutex
@@ -30,10 +31,16 @@ data class LocalLlmRuntimeConfig(
     val cacheDir: String? = null
 )
 
+/**
+ * How one answer is sampled. [enableThinking] lets the model reason before it answers (Gemma 4); its thinking
+ * tokens count toward [maxOutputTokens] (null = the runtime's default), so leave room for both.
+ */
 data class LlmSamplingConfig(
     val topK: Int,
     val topP: Double,
-    val temperature: Double
+    val temperature: Double,
+    val enableThinking: Boolean = false,
+    val maxOutputTokens: Int? = null
 )
 
 interface LocalLlmRuntime {
@@ -66,8 +73,8 @@ private class LiteRtLlmRuntime(
         val engineConfig = EngineConfig(
             modelPath = config.modelPath,
             backend = when (config.backend) {
-                LlmBackend.CPU -> Backend.CPU
-                LlmBackend.GPU -> Backend.GPU
+                LlmBackend.CPU -> Backend.CPU()
+                LlmBackend.GPU -> Backend.GPU()
             },
             maxNumTokens = config.maxTokens,
             cacheDir = config.cacheDir
@@ -194,12 +201,18 @@ private class LiteRtLlmRuntime(
             topP = sampling.topP,
             temperature = sampling.temperature
         )
-        conversation = engine.createConversation(ConversationConfig(samplerConfig = samplerConfig))
+        conversation = engine.createConversation(
+            ConversationConfig(
+                samplerConfig = samplerConfig,
+                maxOutputToken = sampling.maxOutputTokens,
+                thinkingConfig = ThinkingConfig(enableThinking = sampling.enableThinking)
+            )
+        )
         return conversation!!
     }
 
     private fun extractText(message: Message): String {
-        val contents = message.contents
+        val contents = message.contents.contents
         if (contents.isEmpty()) return ""
         val text = StringBuilder()
         contents.forEach { content ->

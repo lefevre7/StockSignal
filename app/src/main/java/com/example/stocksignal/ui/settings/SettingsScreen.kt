@@ -106,8 +106,8 @@ fun SettingsRoute(viewModel: SettingsViewModel = hiltViewModel()) {
         onSnoozeDurationChange = viewModel::setSnoozeDuration,
         onSignalSensitivityChange = viewModel::setSignalSensitivity,
         onImmediatePostsToggle = viewModel::setImmediatePostsEnabled,
-        onOfflineTranslationToggle = viewModel::setOfflineTranslationEnabled,
-        onDeleteOfflineTranslationModel = viewModel::deleteOfflineTranslationModel,
+        onAiThinkingToggle = viewModel::setAiThinkingEnabled,
+        onDeleteAiModel = viewModel::deleteAiModel,
         onDownloadModel = viewModel::downloadModel,
         getModelInfo = viewModel::getModelInfo,
         isModelDownloaded = viewModel.isModelDownloaded(),
@@ -133,8 +133,8 @@ fun SettingsScreen(
     onSnoozeDurationChange: (SnoozeDurationOption) -> Unit,
     onSignalSensitivityChange: (SignalSensitivity) -> Unit,
     onImmediatePostsToggle: (Boolean) -> Unit,
-    onOfflineTranslationToggle: (Boolean) -> Unit,
-    onDeleteOfflineTranslationModel: () -> Unit,
+    onAiThinkingToggle: (Boolean) -> Unit,
+    onDeleteAiModel: () -> Unit,
     onDownloadModel: () -> Unit,
     getModelInfo: () -> Pair<String, String>,
     isModelDownloaded: Boolean,
@@ -335,10 +335,10 @@ fun SettingsScreen(
 
         item {
             StockCard {
-                SettingsSectionHeader(text = "Translation")
+                SettingsSectionHeader(text = "AI model")
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Enable the 1B offline model for translations. Wi-Fi required; uses ~600MB.",
+                    text = "Gemma 4 E2B runs on your phone for the AI score. It is a 2.6 GB download (Wi-Fi).",
                     style = MaterialTheme.typography.bodySmall
                 )
                 Spacer(modifier = Modifier.height(8.dp))
@@ -347,15 +347,22 @@ fun SettingsScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(text = "Offline translation model", style = MaterialTheme.typography.bodyMedium)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = "Think before scoring", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            text = "More careful, about 30 seconds slower per stock.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                     Switch(
-                        checked = settings.offlineTranslationEnabled,
-                        onCheckedChange = onOfflineTranslationToggle
+                        checked = settings.aiThinkingEnabled,
+                        onCheckedChange = onAiThinkingToggle,
+                        modifier = Modifier.testTag("settings_ai_thinking")
                     )
                 }
                 Spacer(modifier = Modifier.height(8.dp))
-                TextButton(onClick = onDeleteOfflineTranslationModel) {
-                    Text("Delete offline model")
+                TextButton(onClick = onDeleteAiModel) {
+                    Text("Delete AI model")
                 }
             }
         }

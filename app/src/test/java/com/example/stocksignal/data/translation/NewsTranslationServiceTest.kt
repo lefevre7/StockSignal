@@ -1,80 +1,427 @@
 package com.example.stocksignal.data.translation
 
 import android.content.Context
+import android.os.Build
 import android.util.Log
 import com.example.stocksignal.core.ExternalExecutionGate
 import io.mockk.every
 import io.mockk.mockkStatic
+import io.mockk.unmockkStatic
 import java.io.File
 import java.security.MessageDigest
 import kotlinx.coroutines.test.runTest
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okio.Buffer
+import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
+@Config(sdk = [Build.VERSION_CODES.TIRAMISU])
 class NewsTranslationServiceTest {
+
+    private lateinit var context: Context
+    private lateinit var server: MockWebServer
+    private lateinit var modelDir: File
+    private val payload = "pretend-model-bytes-0123456789".toByteArray()
 
     @Before
     fun setup() {
         mockkStatic(Log::class)
         every { Log.d(any(), any()) } returns 0
+        every { Log.i(any(), any()) } returns 0
         every { Log.w(any(), any<String>()) } returns 0
         every { Log.w(any(), any<String>(), any()) } returns 0
         every { Log.e(any(), any<String>()) } returns 0
         every { Log.e(any(), any<String>(), any()) } returns 0
+        context = RuntimeEnvironment.getApplication()
+        modelDir = File(context.filesDir, "llm").apply { deleteRecursively() }
+        context.getSharedPreferences("local_model_check", Context.MODE_PRIVATE).edit().clear().commit()
+        server = MockWebServer().apply { start() }
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+        modelDir.deleteRecursively()
+        unmockkStatic(Log::class)
+    }
+
+    private fun spec(bytes: ByteArray = payload, maxTokens: Int = 4096) = LocalModelSpec(
+        label = "Test model",
+        fileName = "test-model.litertlm",
+        url = server.url("/model.litertlm").toString(),
+        expectedBytes = bytes.size.toLong(),
+        expectedSha256 = sha256(bytes),
+        maxTokens = maxTokens,
+        replacedFileNames = listOf("old-model.litertlm")
+    )
+
+    private fun service(
+        spec: LocalModelSpec = spec(),
+        factory: LocalLlmRuntimeFactory = FakeRuntimeFactory(),
+        gpu: (() -> Boolean)? = { false }
+    ) = NewsTranslationService(context, factory, ExternalExecutionGate(), spec, gpu)
+
+    private fun writeModel(bytes: ByteArray = payload): File =
+        File(modelDir.apply { mkdirs() }, "test-model.litertlm").apply { writeBytes(bytes) }
+
+    @Test
+    fun `gemma 4 e2b spec is pinned on hugging face`() {
+        val spec = LocalModelSpec.GEMMA_4_E2B
+        assertEquals("gemma-4-E2B-it.litertlm", spec.fileName)
+        assertTrue(spec.url.startsWith("https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/b3ca0d2f"))
+        assertEquals(2_588_147_712L, spec.expectedBytes)
+        assertEquals(64, spec.expectedSha256.length)
+        assertEquals(4096, spec.maxTokens)
+        assertTrue(spec.replacedFileNames.contains("gemma3-1b-it-int4.litertlm"))
+        assertEquals(spec, LlmRuntimeModule.provideLocalModelSpec())
     }
 
     @Test
-    fun `local model file path uses litertlm extension`() {
-        val context: Context = RuntimeEnvironment.getApplication()
-        val service = NewsTranslationService(context, FakeRuntimeFactory(), ExternalExecutionGate())
-
-        assertTrue(service.getLocalModelFilePath().endsWith(".litertlm"))
+    fun `path label and sizes come from the spec`() {
+        val service = service()
+        assertTrue(service.getLocalModelFilePath().endsWith("llm/test-model.litertlm"))
+        assertEquals("Test model", service.getLocalModelLabel())
+        assertEquals(payload.size.toLong(), service.getLocalModelExpectedBytes())
+        assertEquals(payload.size.toLong() * 12 / 10, service.getLocalModelRequiredBytes())
+        assertEquals("", service.getLocalModelSha256())
+        assertFalse(service.isLocalModelIncompatible())
+        assertNull(service.getLocalModelIncompatibilityMessage())
     }
 
     @Test
-    fun `primary model url uses litertlm download`() {
-        assertTrue(NewsTranslationService.PRIMARY_MODEL_URL.endsWith(".litertlm?download=true"))
+    fun `missing or wrong size model is not available`() = runTest {
+        val service = service()
+        assertFalse(service.isLocalModelAvailable())
+        writeModel("short".toByteArray())
+        assertFalse(service.isLocalModelAvailable())
+        assertFalse(service.isLocalModelUsable())
     }
 
     @Test
-    fun `local model validation caches size and sha`() = runTest {
-        val context: Context = RuntimeEnvironment.getApplication()
-        val service = NewsTranslationService(context, FakeRuntimeFactory(), ExternalExecutionGate())
-        val modelDir = File(context.filesDir, "llm")
-        modelDir.mkdirs()
-        val modelFile = File(modelDir, "gemma3-1b-it-int4.litertlm")
-        val payload = "test-model"
-        modelFile.writeText(payload)
-
-        val available = service.isLocalModelAvailable()
-        assertTrue(available)
-        assertEquals(modelFile.length(), service.getLocalModelExpectedBytes())
+    fun `checked model is remembered and not hashed again`() = runTest {
+        val file = writeModel()
+        val service = service()
+        assertTrue(service.isLocalModelAvailable())
         assertEquals(sha256(payload), service.getLocalModelSha256())
+        // Same size and time, different bytes: the remembered check answers without hashing.
+        val modified = file.lastModified()
+        file.writeBytes(payload.reversedArray())
+        file.setLastModified(modified)
+        assertTrue(service(spec()).isLocalModelAvailable())
     }
 
-    private fun sha256(value: String): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        val bytes = digest.digest(value.toByteArray())
-        return bytes.joinToString("") { "%02x".format(it) }
+    @Test
+    fun `wrong hash is remembered as invalid`() = runTest {
+        writeModel(payload.reversedArray())
+        val service = service()
+        assertFalse(service.isLocalModelAvailable())
+        assertFalse(service.isLocalModelAvailable())
+        assertEquals("", service.getLocalModelSha256())
     }
 
-    private class FakeRuntimeFactory : LocalLlmRuntimeFactory {
+    @Test
+    fun `download checks the file then replaces old models and caches`() = runTest {
+        File(modelDir.apply { mkdirs() }, "old-model.litertlm").writeText("old")
+        File(modelDir, "old-model.litertlm.part").writeText("old part")
+        File(modelDir, "cache").apply { mkdirs() }.resolve("stale.bin").writeText("x")
+        server.enqueue(MockResponse().setBody(Buffer().write(payload)))
+        val progress = mutableListOf<Int>()
+        val service = service()
+
+        assertTrue(service.downloadLocalModel { progress += it })
+
+        assertEquals(100, progress.last())
+        assertTrue(File(modelDir, "test-model.litertlm").readBytes().contentEquals(payload))
+        assertFalse(File(modelDir, "old-model.litertlm").exists())
+        assertFalse(File(modelDir, "old-model.litertlm.part").exists())
+        assertFalse(File(modelDir, "cache").exists())
+        assertEquals(sha256(payload), service.getLocalModelSha256())
+        assertTrue(service.isLocalModelUsable())
+    }
+
+    @Test
+    fun `download resumes a partial file with a range request`() = runTest {
+        val half = payload.size / 2
+        File(modelDir.apply { mkdirs() }, "test-model.litertlm.part").writeBytes(payload.copyOfRange(0, half))
+        server.enqueue(
+            MockResponse().setResponseCode(206).setBody(Buffer().write(payload.copyOfRange(half, payload.size)))
+        )
+
+        assertTrue(service().downloadLocalModel { })
+
+        assertEquals("bytes=$half-", server.takeRequest().getHeader("Range"))
+        assertTrue(File(modelDir, "test-model.litertlm").readBytes().contentEquals(payload))
+    }
+
+    @Test
+    fun `download starts over when the server ignores the range`() = runTest {
+        File(modelDir.apply { mkdirs() }, "test-model.litertlm.part").writeBytes(payload.copyOfRange(0, 5))
+        server.enqueue(MockResponse().setResponseCode(200).setBody(Buffer().write(payload)))
+
+        assertTrue(service().downloadLocalModel { })
+        assertTrue(File(modelDir, "test-model.litertlm").readBytes().contentEquals(payload))
+    }
+
+    @Test
+    fun `download restarts an oversized part file`() = runTest {
+        File(modelDir.apply { mkdirs() }, "test-model.litertlm.part").writeBytes(payload + payload)
+        server.enqueue(MockResponse().setBody(Buffer().write(payload)))
+
+        assertTrue(service().downloadLocalModel { })
+        assertEquals(null, server.takeRequest().getHeader("Range"))
+    }
+
+    @Test
+    fun `download fails on http error short file or wrong hash`() = runTest {
+        server.enqueue(MockResponse().setResponseCode(500))
+        assertFalse(service().downloadLocalModel { })
+
+        server.enqueue(MockResponse().setBody(Buffer().write(payload.copyOfRange(0, 4))))
+        assertFalse(service().downloadLocalModel { })
+        assertTrue(File(modelDir, "test-model.litertlm.part").exists()) // kept to resume
+
+        File(modelDir, "test-model.litertlm.part").delete()
+        server.enqueue(MockResponse().setBody(Buffer().write(payload.reversedArray())))
+        assertFalse(service().downloadLocalModel { })
+        assertFalse(File(modelDir, "test-model.litertlm.part").exists())
+        assertFalse(File(modelDir, "test-model.litertlm").exists())
+    }
+
+    @Test
+    fun `download fails when the connection breaks`() = runTest {
+        val unreachable = spec().copy(url = "http://127.0.0.1:1/model.litertlm")
+        assertFalse(service(spec = unreachable).downloadLocalModel { })
+    }
+
+    @Test
+    fun `download is skipped when the model is already there`() = runTest {
+        writeModel()
+        val progress = mutableListOf<Int>()
+        assertTrue(service().downloadLocalModel { progress += it })
+        assertEquals(listOf(100), progress)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `delete removes the model marks caches and the remembered check`() = runTest {
+        writeModel()
+        File(modelDir, "test-model.litertlm.gpu-crashed").writeText("")
+        File(modelDir, "old-model.litertlm").writeText("old")
+        val service = service()
+        assertTrue(service.isLocalModelAvailable())
+
+        assertTrue(service.deleteLocalModel())
+
+        assertFalse(File(modelDir, "test-model.litertlm").exists())
+        assertFalse(File(modelDir, "test-model.litertlm.gpu-crashed").exists())
+        assertFalse(File(modelDir, "old-model.litertlm").exists())
+        assertEquals("", service.getLocalModelSha256())
+        assertTrue(service.deleteLocalModel()) // nothing left: still fine
+    }
+
+    @Test
+    fun `prompt budget leaves room for the answer`() {
+        val service = service()
+        assertEquals(((4096 - 512 - 64) * 1.8).toInt(), service.maxInputChars(512))
+        assertEquals(((4096 - 1536 - 64) * 1.8).toInt(), service.maxInputChars(1536))
+        assertEquals((256 * 1.8).toInt(), service(spec(maxTokens = 600)).maxInputChars(512))
+    }
+
+    @Test
+    fun `generate needs a checked model`() = runTest {
+        assertNull(service().generateLocalResponse("hello", temperature = 0f, topK = 1))
+    }
+
+    @Test
+    fun `generate passes thinking and the answer budget and cuts long prompts`() = runTest {
+        writeModel()
+        val factory = FakeRuntimeFactory()
+        val service = service(factory = factory)
+        val long = "x".repeat(10_000)
+
+        val answer = service.generateLocalResponse(
+            long, temperature = 0.1f, topK = 99, topP = 2f, enableThinking = true, maxOutputTokens = 1536
+        )
+
+        assertEquals("ok", answer)
+        val runtime = factory.runtimes.single()
+        assertEquals(LlmBackend.CPU, factory.configs.single().backend)
+        assertEquals(4096, factory.configs.single().maxTokens)
+        assertTrue(factory.configs.single().cacheDir!!.endsWith("llm/cache"))
+        val sampling = runtime.samplings.single()
+        assertTrue(sampling.enableThinking)
+        assertEquals(1536, sampling.maxOutputTokens)
+        assertEquals(40, sampling.topK)
+        assertEquals(1.0, sampling.topP, 0.0)
+        assertEquals(service.maxInputChars(1536), runtime.prompts.single().length)
+        assertTrue(runtime.prompts.single().endsWith("... [truncated]"))
+        // The runtime is reused for the next answer.
+        service.generateLocalResponse("short", temperature = 0f, topK = 1)
+        assertEquals(1, factory.runtimes.size)
+        assertEquals(512, runtime.samplings.last().maxOutputTokens)
+    }
+
+    @Test
+    fun `empty answer is returned as empty text`() = runTest {
+        writeModel()
+        val factory = FakeRuntimeFactory(answer = "   ")
+        assertEquals("", service(factory = factory).generateLocalResponse("hi", 0f, 1))
+    }
+
+    @Test
+    fun `gpu failure falls back to the cpu with a warning`() = runTest {
+        writeModel()
+        val factory = FakeRuntimeFactory(failOn = setOf(LlmBackend.GPU))
+        val service = service(factory = factory, gpu = { true })
+
+        assertEquals("ok", service.generateLocalResponse("hi", 0f, 1))
+
+        assertEquals(listOf(LlmBackend.GPU, LlmBackend.CPU), factory.configs.map { it.backend })
+        assertEquals("GPU unavailable; the AI model runs on the CPU (slower).", service.consumeWarningMessage())
+        assertNull(service.consumeWarningMessage())
+        assertFalse(File(modelDir, "test-model.litertlm.gpu-starting").exists())
+    }
+
+    @Test
+    fun `gpu start that never returned is not tried again`() = runTest {
+        writeModel()
+        File(modelDir, "test-model.litertlm.gpu-starting").writeText("")
+        val factory = FakeRuntimeFactory()
+        val service = service(factory = factory, gpu = { true })
+
+        service.generateLocalResponse("hi", 0f, 1)
+
+        assertEquals(listOf(LlmBackend.CPU), factory.configs.map { it.backend })
+        assertTrue(File(modelDir, "test-model.litertlm.gpu-crashed").exists())
+    }
+
+    @Test
+    fun `gpu is used when offered and starts`() = runTest {
+        writeModel()
+        val factory = FakeRuntimeFactory()
+        service(factory = factory, gpu = { true }).generateLocalResponse("hi", 0f, 1)
+        assertEquals(listOf(LlmBackend.GPU), factory.configs.map { it.backend })
+    }
+
+    @Test
+    fun `app checks for an emulator and opencl when no override is given`() = runTest {
+        writeModel()
+        val factory = FakeRuntimeFactory()
+        service(factory = factory, gpu = null).generateLocalResponse("hi", 0f, 1)
+        // Robolectric has no OpenCL library, so the CPU is chosen.
+        assertEquals(LlmBackend.CPU, factory.configs.single().backend)
+    }
+
+    @Test
+    fun `cpu start failure marks the model incompatible`() = runTest {
+        writeModel()
+        val factory = FakeRuntimeFactory(failOn = setOf(LlmBackend.CPU))
+        val service = service(factory = factory)
+
+        assertNull(service.generateLocalResponse("hi", 0f, 1))
+
+        assertTrue(service.isLocalModelIncompatible())
+        assertFalse(service.isLocalModelUsable())
+        assertEquals("The Test model AI model is not usable on this device.", service.getLocalModelIncompatibilityMessage())
+        assertNull(service.generateLocalResponse("again", 0f, 1))
+        assertNull(service.translateWithLocalModel("cześć"))
+        assertTrue(service.deleteLocalModel())
+        assertFalse(service.isLocalModelIncompatible())
+    }
+
+    @Test
+    fun `generation error from the model marks it incompatible`() = runTest {
+        writeModel()
+        val factory = FakeRuntimeFactory(generateError = IllegalStateException("LiteRT model signature error"))
+        val service = service(factory = factory)
+        assertNull(service.generateLocalResponse("hi", 0f, 1))
+        assertTrue(service.isLocalModelIncompatible())
+        assertTrue(factory.runtimes.single().closed)
+    }
+
+    @Test
+    fun `other generation errors just return nothing`() = runTest {
+        writeModel()
+        val factory = FakeRuntimeFactory(generateError = IllegalStateException("out of time"))
+        val service = service(factory = factory)
+        assertNull(service.generateLocalResponse("hi", 0f, 1))
+        assertFalse(service.isLocalModelIncompatible())
+    }
+
+    @Test
+    fun `translation parses json and retries once`() = runTest {
+        writeModel()
+        val factory = FakeRuntimeFactory(answers = ArrayDeque(listOf("not json", "{\"englishTranslation\":\"Hello\"}")))
+        assertEquals("Hello", service(factory = factory).translateWithLocalModel("Cześć"))
+
+        val raw = FakeRuntimeFactory(answers = ArrayDeque(listOf("```json {\u201CenglishTranslation\u201D:\u201CHi\u201D} ```")))
+        assertEquals("Hi", service(factory = raw).translateWithLocalModel("Cześć"))
+
+        val plain = FakeRuntimeFactory(answers = ArrayDeque(listOf("nope", "<model_turn>Hi there</model_turn>")))
+        assertEquals("Hi there", service(factory = plain).translateWithLocalModel("Cześć"))
+
+        val blank = FakeRuntimeFactory(answers = ArrayDeque(listOf("")))
+        assertNull(service(factory = blank).translateWithLocalModel("Cześć"))
+
+        val badJson = FakeRuntimeFactory(answers = ArrayDeque(listOf("{bad}", "{\"englishTranslation\":\"\"}")))
+        assertEquals("{\"englishTranslation\":\"\"}", service(factory = badJson).translateWithLocalModel("x"))
+    }
+
+    @Test
+    fun `storage and wifi checks never throw`() {
+        val service = service()
+        assertFalse(service.hasEnoughStorage(Long.MAX_VALUE))
+        service.isOnWifi() // Robolectric's network varies; it must simply not throw
+    }
+
+    private fun sha256(bytes: ByteArray): String =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private class FakeRuntimeFactory(
+        private val answer: String = "ok",
+        private val answers: ArrayDeque<String>? = null,
+        private val failOn: Set<LlmBackend> = emptySet(),
+        private val generateError: Exception? = null
+    ) : LocalLlmRuntimeFactory {
+        val configs = mutableListOf<LocalLlmRuntimeConfig>()
+        val runtimes = mutableListOf<FakeRuntime>()
+
         override fun create(config: LocalLlmRuntimeConfig): LocalLlmRuntime {
-            return FakeRuntime()
+            configs += config
+            if (config.backend in failOn) throw IllegalStateException("LiteRT init failed on ${config.backend}")
+            return FakeRuntime(answer, answers, generateError).also { runtimes += it }
         }
     }
 
-    private class FakeRuntime : LocalLlmRuntime {
+    private class FakeRuntime(
+        private val answer: String,
+        private val answers: ArrayDeque<String>?,
+        private val generateError: Exception?
+    ) : LocalLlmRuntime {
+        val prompts = mutableListOf<String>()
+        val samplings = mutableListOf<LlmSamplingConfig>()
+        var closed = false
+
         override suspend fun generate(prompt: String, sampling: LlmSamplingConfig): String {
-            return "ok"
+            prompts += prompt
+            samplings += sampling
+            generateError?.let { throw it }
+            return answers?.removeFirstOrNull() ?: answer
         }
 
-        override fun close() = Unit
+        override fun close() {
+            closed = true
+        }
     }
 }

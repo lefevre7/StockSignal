@@ -22,6 +22,9 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.StockSignal">
+        <!-- LiteRT-LM GPU backend (OpenCL) on Android 12+; optional so devices without it fall back to the CPU -->
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+        <uses-native-library android:name="libvndksupport.so" android:required="false" />
         
         <!-- Disable default WorkManager initialization to use Hilt's HiltWorkerFactory -->
         <provider

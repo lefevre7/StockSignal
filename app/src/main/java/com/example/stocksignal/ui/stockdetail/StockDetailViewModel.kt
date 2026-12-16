@@ -638,27 +638,22 @@ class StockDetailViewModel @Inject constructor(
                 }
             }
             if (!success) {
-                Log.w(TAG, "Offline model download failed; attempting asset pack fallback.")
-                val assetPackSuccess = translationService.tryFetchLocalModelFromAssetPack()
-                if (!assetPackSuccess) {
-                    val modelPath = translationService.getLocalModelFilePath()
-                    val modelHash = translationService.getLocalModelSha256()
-                    val hashLabel = if (modelHash.isNotBlank()) " (SHA-256: $modelHash)" else ""
-                    _uiState.update {
-                        it.copy(
-                            translationMessage = "Offline model download failed. " +
-                                "Sideload to $modelPath$hashLabel and retry.",
-                            translationDownloadProgress = null,
-                            translationDownloadInProgress = false,
-                            showTranslationPrompt = false,
-                            translationPromptTitle = null,
-                            translationPromptMessage = null,
-                            translationPromptType = null,
-                            showTranslationRetry = true
-                        )
-                    }
-                    return@launch
+                Log.w(TAG, "Offline model download failed.")
+                val modelPath = translationService.getLocalModelFilePath()
+                _uiState.update {
+                    it.copy(
+                        translationMessage = "Offline model download failed. " +
+                            "Sideload to $modelPath and retry.",
+                        translationDownloadProgress = null,
+                        translationDownloadInProgress = false,
+                        showTranslationPrompt = false,
+                        translationPromptTitle = null,
+                        translationPromptMessage = null,
+                        translationPromptType = null,
+                        showTranslationRetry = true
+                    )
                 }
+                return@launch
             }
             _uiState.update {
                 it.copy(

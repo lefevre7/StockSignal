@@ -21,5 +21,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "StockSignal"
 include(":app")
-include(":gemma3_1b_model")
  
