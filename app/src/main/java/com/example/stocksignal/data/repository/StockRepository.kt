@@ -15,7 +15,6 @@ import com.example.stocksignal.domain.model.ChartRange
 import com.example.stocksignal.domain.model.PriceCandle
 import com.example.stocksignal.domain.model.NotificationEventType
 import com.example.stocksignal.domain.model.StockOverview
-import com.example.stocksignal.domain.model.StockNewsItem
 import java.time.DayOfWeek
 import java.time.Duration
 import java.time.LocalDate
@@ -750,13 +749,6 @@ class StockRepository @Inject constructor(
         val age = Duration.between(fetchedAt, LocalDateTime.now())
         val ttl = Duration.ofMinutes(10)
         return age > ttl
-    }
-
-    suspend fun updateOverviewNews(symbol: String, news: List<StockNewsItem>) {
-        val cached = overviewCacheRepository.getCache(symbol) ?: return
-        overviewCacheRepository.upsert(
-            cached.copy(newsJson = StockNewsJson.toJson(news))
-        )
     }
 
     private suspend fun loadOverviewOrNull(symbol: String): StockOverview? {

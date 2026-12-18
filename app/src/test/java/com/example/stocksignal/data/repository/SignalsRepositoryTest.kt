@@ -229,7 +229,6 @@ class SignalsRepositoryTest {
             ),
             selectedChartRange = ChartRange.ONE_DAY,
             immediatePostsEnabled = false,
-            offlineTranslationEnabled = true,
             onboardingCompleted = true,
             holdingPeriod = HoldingPeriod.DAYS
         )

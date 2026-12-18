@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.stocksignal.ui.components.MobileDataDownloadDialog
 import com.example.stocksignal.util.ExactAlarmPermission
 
 @Composable
@@ -127,12 +128,12 @@ fun OnboardingRoute(
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "StockSignal uses an on-device AI model (Gemma 3 1B) to generate intelligent signal scores. This ensures your data stays private and works offline.",
+                            text = "StockSignal uses an on-device AI model (Gemma 4 E2B) for its AI score. Your data stays on your phone and it works offline.",
                             style = MaterialTheme.typography.bodyMedium
                         )
                         Spacer(modifier = Modifier.height(16.dp))
                         Text(
-                            text = "Download size: ~584 MB",
+                            text = "Download size: about 2.6 GB (Wi-Fi)",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -176,6 +177,12 @@ fun OnboardingRoute(
                                 }
                             }
                             else -> {
+                                if (modelDownloadState.askMobileData) {
+                                    MobileDataDownloadDialog(
+                                        onDownloadAnyway = viewModel::downloadOnMobileData,
+                                        onCancel = viewModel::cancelMobileDataDownload
+                                    )
+                                }
                                 Button(onClick = { viewModel.downloadModel() }) {
                                     Text("Start Download")
                                 }

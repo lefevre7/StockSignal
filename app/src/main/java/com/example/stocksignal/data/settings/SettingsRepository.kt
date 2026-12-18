@@ -31,16 +31,6 @@ class SettingsRepository @Inject constructor(
             emit(createDefaultSettings())
         }
 
-    suspend fun isOfflineTranslationPreferenceSet(): Boolean {
-        return try {
-            val prefs = dataStore.data.first()
-            prefs.asMap().containsKey(SettingsKeys.offlineTranslationEnabled)
-        } catch (e: Exception) {
-            Log.e(TAG, "Error checking offline translation preference state", e)
-            false
-        }
-    }
-
     suspend fun setFrequency(frequency: NotificationFrequency) {
         try {
             dataStore.edit { prefs ->
@@ -140,17 +130,6 @@ class SettingsRepository @Inject constructor(
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error setting immediate posts: $enabled", e)
-            throw e
-        }
-    }
-
-    suspend fun setOfflineTranslationEnabled(enabled: Boolean) {
-        try {
-            dataStore.edit { prefs ->
-                prefs[SettingsKeys.offlineTranslationEnabled] = enabled
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error setting offline translation enabled: $enabled", e)
             throw e
         }
     }
@@ -260,9 +239,8 @@ class SettingsRepository @Inject constructor(
             ChartRange.valueOf(this[SettingsKeys.selectedChartRange] ?: holdingPeriodDefaultChartRange.name)
         }.getOrDefault(holdingPeriodDefaultChartRange)
         val immediatePostsEnabled = this[SettingsKeys.immediatePostsEnabled] ?: false
-        val offlineTranslationEnabled = this[SettingsKeys.offlineTranslationEnabled] ?: true
         val onboardingCompleted = this[SettingsKeys.onboardingCompleted] ?: false
-        val aiThinkingEnabled = this[SettingsKeys.aiThinkingEnabled] ?: true
+        val aiThinkingEnabled = this[SettingsKeys.aiThinkingEnabled] ?: false
 
         return AppSettings(
             frequency = frequency,
@@ -274,7 +252,6 @@ class SettingsRepository @Inject constructor(
             signalSensitivity = sensitivity,
             selectedChartRange = selectedChartRange,
             immediatePostsEnabled = immediatePostsEnabled,
-            offlineTranslationEnabled = offlineTranslationEnabled,
             onboardingCompleted = onboardingCompleted,
             holdingPeriod = holdingPeriod,
             aiThinkingEnabled = aiThinkingEnabled
@@ -343,7 +320,6 @@ class SettingsRepository @Inject constructor(
                 ),
                 selectedChartRange = defaultChartRange,
                 immediatePostsEnabled = false,
-                offlineTranslationEnabled = true,
                 onboardingCompleted = false,
                 holdingPeriod = defaultHoldingPeriod
             )
@@ -375,7 +351,6 @@ private object SettingsKeys {
     val strongSellThreshold = intPreferencesKey("strong_sell_threshold")
     val selectedChartRange = stringPreferencesKey("selected_chart_range")
     val immediatePostsEnabled = booleanPreferencesKey("immediate_posts_enabled")
-    val offlineTranslationEnabled = booleanPreferencesKey("offline_translation_enabled")
     val onboardingCompleted = booleanPreferencesKey("onboarding_completed")
     val holdingPeriod = stringPreferencesKey("holding_period")
     val aiThinkingEnabled = booleanPreferencesKey("ai_thinking_enabled")

@@ -72,9 +72,11 @@ data class AppSettings(
     val signalSensitivity: SignalSensitivity,
     val selectedChartRange: ChartRange,
     val immediatePostsEnabled: Boolean,
-    val offlineTranslationEnabled: Boolean,
     val onboardingCompleted: Boolean,
     val holdingPeriod: HoldingPeriod,
-    /** Gemma 4 lets the AI score reason before answering: more careful, about 30 s slower per score (answer 83C). */
-    val aiThinkingEnabled: Boolean = true
+    /**
+     * Gemma 4 lets the AI score reason before answering. Off by default (owner's answer 104C, 2026-12-17, replacing
+     * 83C): on the 4 GB emulator one score took 12.9 s without thinking and 40-78 s with it.
+     */
+    val aiThinkingEnabled: Boolean = false
 )

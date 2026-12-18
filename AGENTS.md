@@ -8,17 +8,20 @@ Purpose: Architecture and workflow reference for contributors.
 - **Initial Design Spec:** `docs/INITIAL_DESIGN.md` — original product requirements and UI/UX specifications.
 - **Data providers, paper trading, Gemma 4 E2B (planned 2026-12-16):** `docs/DATA_PROVIDERS.md` — the owner's decisions
   for replacing Stooq with Alpaca (prices, paper trading, autopilot) and Finnhub (company data, news, earnings,
-  analysts, insiders), the Stooq-import fallback, symbol migration and the Gemma 4 E2B swap. Not built yet; until it is,
-  `CURRENT_DESIGN.md` describes the Stooq app. Read-only key check: `python3 -I tools/provider_key_test.py`.
+  analysts, insiders), the Stooq-import fallback, symbol migration and the Gemma 4 E2B swap. The Gemma 4 E2B swap is
+  built (see "Gemma 4 E2B swap (2026-12-16)" below); the rest is not built yet, and until it is `CURRENT_DESIGN.md`
+  describes the Stooq app. Read-only key check: `python3 -I tools/provider_key_test.py`.
 - **Signals beyond price (2026-12-16):** `docs/SIGNAL_EVIDENCE.md` — research evidence, the forecast lab's pre-registered
-  tests (lab `PREREGISTRATION.md` §13) and the rule that a signal enters the score only after passing them.
+  tests (lab `PREREGISTRATION.md` §13) and the rule that a signal enters the score only after passing them. None passed
+  §13; earnings and revenue surprises then passed their own decision test as a separate half-weight part of the score
+  (lab §15, 2026-12-17: +0.36% a year over today's badge on 2019–26), planned for P2.
 
 ## Architecture Overview
 - UI: Jetpack Compose screens with ViewModels and Compose Navigation (single-activity).
 - DI: Hilt modules provide repositories, DAOs, and network clients.
 - Data: Room (v7, 9 entities) caches for market data + DataStore for settings + DataStore for diagnostics.
 - Networking: Retrofit Stooq API + HTML/CSV/JS parsers + OkHttp interceptor chain (rate limiting, blocking, browser spoofing).
-- Signals: 7-rule scoring engine (IndicatorCalculator → RuleBasedSignalModel → SignalEngine); MACD and Bollinger count the other way on daily bars. A Sell or Strong Sell needs at least 3 of the 7 rules pointing to Sell (otherwise Hold, −29). The badge always shows the rule score; Gemma3-1B-IT (LiteRT) adds a separate AI Score and reasoning. `RangeBandCalculator` adds a likely-range band (shared GARCH, EWMA fallback) and an unusual-move flag on the stock detail screen and watchlist cards; on daily bars the confidence's calm part uses the band's 1-day width instead of ATR. See "Signal Changes (2026-12-15)" below.
+- Signals: 7-rule scoring engine (IndicatorCalculator → RuleBasedSignalModel → SignalEngine); MACD and Bollinger count the other way on daily bars. A Sell or Strong Sell needs at least 3 of the 7 rules pointing to Sell (otherwise Hold, −29). The badge always shows the rule score; Gemma 4 E2B (LiteRT-LM, on the phone) adds a separate AI Score and reasoning. `RangeBandCalculator` adds a likely-range band (shared GARCH, EWMA fallback) and an unusual-move flag on the stock detail screen and watchlist cards; on daily bars the confidence's calm part uses the band's 1-day width instead of ATR. See "Signal Changes (2026-12-15)" below.
 - Charts: Vico (Compose) for sparkline and detail charts.
 - Notifications: AlarmManager-scheduled windows → `NotificationAlarmReceiver` (cache-only pre-notify bookkeeping, blocked/weekend skips) → `WindowRunService` / WorkManager workers → `BackgroundStooqExecutionGate` FIFO → signal evaluation → `NotificationQueueProcessor` (caps, quiet hours, active-notification blocking) → `NotificationPublisher` → Android system notifications. Series whose last candle is more than 7 days old are skipped (`NotificationWindowRunner.STALE_THRESHOLD`; there is no 10-minute data-age check), and cooldown duplicates (same ticker+tier within 24h) are suppressed.
 - Premarket: 5-sample premarket quote pipeline (bid/ask data, 10-min intervals before market open).
@@ -636,8 +639,107 @@ From the code review of `b2877c3` (the owner's answers 1A and 2A); lab evidence 
 - **Band constants:** fixed. Refitting them every year was 0.4–0.5% better than never refitting over
   2011–2026 (forecast lab `scripts/refit_test.py`), under the 1% bar set beforehand.
 
+## Gemma 4 E2B swap (2026-12-16)
+
+The owner's answers 45, 74A, 77A/50B, 83C (thinking on; replaced by 104C, off) and 98–99 (`docs/DATA_PROVIDERS.md` §10).
+- **Model:** `LocalModelSpec.GEMMA_4_E2B` (provided by `LlmRuntimeModule.provideLocalModelSpec`):
+  `gemma-4-E2B-it.litertlm`, 2,588,147,712 bytes, Apache-2.0, Hugging Face `litert-community/gemma-4-E2B-it-litert-lm`
+  pinned at commit `b3ca0d2f`, SHA-256 checked. It replaces Gemma 3 1B (`gemma3-1b-it-int4.litertlm`, 584 MB) and the
+  270M model; their files and the runtime's cache are deleted after the new download.
+- **Runtime:** LiteRT-LM 0.16.1 (the newest release built with Kotlin 2.2; 0.17 and later need Kotlin 2.4 metadata) and
+  kotlinx-coroutines 1.9.0. GPU unless the device looks like an emulator, has no OpenCL, or an earlier GPU start
+  crashed the app (a `<file>.gpu-starting` mark left behind becomes `<file>.gpu-crashed`); a GPU start that throws falls
+  back to the CPU. The manifest asks for `libOpenCL.so` and `libvndksupport.so` with `required="false"`.
+- **Token budget:** 4,096 tokens for prompt plus answer (`LocalModelSpec.maxTokens`, answer 45). The answer gets 512
+  tokens (`AiSignalScorer.ANSWER_OUTPUT_TOKENS`), or 1,536 with thinking (`THINKING_OUTPUT_TOKENS`), because the thinking
+  counts toward the answer (with 600 the answer came back empty). The prompt is cut to fit the rest:
+  `LocalModelService.maxInputChars` = (4,096 − answer tokens − 64) × 1.8 characters.
+- **Thinking setting:** Settings → AI model → "Think before scoring" (testTag `settings_ai_thinking`,
+  `AppSettings.aiThinkingEnabled`, DataStore key `ai_thinking_enabled`), off by default since 2026-12-17 (answer 104C;
+  83C had it on): one score took 12.9 s without thinking and 40–78 s with it on the 4 GB emulator.
+- **Download:** resumable: a `.part` file continued with an HTTP Range request; the finished file must match the pinned
+  size and SHA-256 before it replaces anything. The check (size, last-modified time, hash) is remembered in the
+  SharedPreferences file `local_model_check`, so the 2.6 GB file is hashed once. Settings has "Delete AI model".
+- **Download checks (answer 98, A and B):** onboarding and Settings call `LocalModelService.checkBeforeDownload()`
+  first. Too little free space stops the download with "Not enough free space: the AI model needs 3.1 GB free."
+  (`getLocalModelRequiredBytes`: what is left of the file after any partial `.part` download, plus 20% of the file).
+  Off Wi-Fi a "Not on Wi-Fi" question asks first (`MobileDataDownloadDialog`, "Download anyway" / "Cancel"). An
+  already-downloaded model skips both. Wording in `ui/components/AiModelDownload.kt` (`AiModelText`).
+- **"Runs on" line (answer 99A):** Settings → AI model shows "Runs on: GPU" or "Runs on: CPU (slower)" (testTag
+  `settings_ai_runs_on`). `LocalModelService.getBackendStatus()` returns the backend of the last start (remembered in
+  `local_model_check` until the model is deleted) or, before any start, the one the next start will try, shown with
+  "(expected)". It replaces the "GPU unavailable" toast, which only the removed translation prompt showed; that
+  warning code is gone.
+- **Translation removed (77A/50B):** headlines reach the News tab and the AI prompt ("News headlines:") as published.
+  `NewsTranslationService` is now `LocalModelService` (package `data.translation` kept). Gone: `offlineTranslationEnabled`
+  and its DataStore handling, the stock detail translation prompt and toast, `StockNewsItem.translatedTitle` and
+  `translatedPublishedAtText`, and `StockRepository.updateOverviewNews` (it only saved translated headlines).
+- **Build:** the Play Asset Delivery pack `gemma3_1b_model` is no longer built (`settings.gradle.kts`); its folder stays
+  in git (the owner's answer 100B). To put the model on a test device without the app downloading it:
+  `./gradlew pushAiModel -PaiModelPath=/path/to/gemma-4-E2B-it.litertlm`, or add `-PpushAiModel` to
+  `connectedDebugAndroidTest` (the file defaults to the repo root, which git ignores).
+- **74A measurement (2026-12-16, `AiScoreOnDeviceMeasurementTest`):** run on a temporary copy of `4GB_Ram` (same
+  android-36 Google APIs arm64 image, 4 cores, 4 GB RAM; a 12 GB disk because `4GB_Ram`'s 6 GB disk had only 2.3 GB
+  free beside other apps; the copy was deleted afterwards). Emulator = CPU backend. A typical prompt (20 of 120 daily
+  bars, indicators, the rule summary, the overview, 10 headlines) is 4,270 characters, about 2,372 tokens by the
+  app's 1.8-characters-a-token rule; the room is 6,336 characters with thinking off and 4,492 with thinking on, so
+  thinking leaves 222 characters spare. Load and first answer 3.6 s; one AI score 12.9 s with thinking off; 77.5 s
+  with thinking on (the first answer, 40.4 s, was cut off mid-JSON, probably out of its 1,536-token budget, and the
+  retry took 37.1 s). Both completed answers gave score 68 and confidence 72, exactly the rule score and confidence
+  in the prompt (the cut-off thinking answer had 65 and 80). Memory: the app went from 126 MB to a peak of 3,016 MB
+  (PSS; 2,696 MB resident); the device's free memory fell to 1,285 MB of 3,921 MB and Android closed 47 background
+  processes; the app survived. On the owner's phone (GPU) gemma-lab measured 1,860 MB peak.
+- **Prompt bench (answer 103, 2026-12-17):** `AiPromptBenchExportTest` (unit test, skipped unless the environment
+  variables `PROMPT_BENCH_CASES` and `PROMPT_BENCH_OUT` are set) writes the app's exact rule score and AI prompt for
+  stock-days built by the forecast lab (`scripts/prompt_bench_cases.py`); `scripts/prompt_bench.py` runs them and edited
+  versions through Gemma 4 E2B on the Mac (`AiSignalScorer.buildPrompt` is `internal` for this). On 60 stock-days of
+  2015–2019 with today's prompt Gemma's AI score and confidence were the rule score and confidence in all 60: today's
+  AI score adds nothing. Without those two lines it called 54 of 60 Buy; with the meaning of the numbers spelled out
+  ("calibrated"/"lean") 50 of 60 Hold and 2 copies; "lean" (10 bars, 5 headlines) uses 1,421 tokens instead of 1,945.
+  Real tokens: about 1.72 characters a token (the app assumes 1.8). Details: lab `results/prompt_bench/RESULTS.md`.
+- **Lean prompt in the app (answer 106A, 2026-12-17):** `AiSignalScorer.buildPrompt` no longer hands Gemma the rule
+  score and confidence, asks for reasons and summary before score and confidence, says what the numbers mean (most
+  stocks have no clear edge; stay within −29..29 unless several pieces of evidence agree; don't copy a number) in place
+  of the tier thresholds, and sends 10 bars and 5 headlines (`RECENT_CANDLE_COUNT`, `MAX_NEWS_ITEMS`). Checked: the app's
+  new prompts equal the bench's "lean" text on all 150 bench stock-days.
+- **Does the AI score predict? (lab §16, answer 107A, 2026-12-17):** on 1,500 stock-days of 2011–2020, its rank
+  correlation with the next 63 trading days' excess return was +0.034 [−0.003, +0.079] (not clearly above zero), the
+  rule score's −0.061 [−0.111, −0.015], AI minus rule +0.095 [+0.043, +0.152]: better than the badge, not proven on its
+  own. Details: `docs/SIGNAL_EVIDENCE.md`, lab `results/predict16/RESULTS.md`.
+- **Not done yet:** the same check on the phone; the 45A prompt with "all or most" of the stock's data (comes with
+  the Finnhub data, P2); the cloud option (84).
+- **Tests (2026-12-16):** 717 unit tests pass (11 skipped) and `assembleDebug` builds. That is 721 before this step
+  minus 4 translation-only tests (the local-model translation test, the two `updateOverviewNews` tests, and two
+  stock-detail translation tests replaced by one that checks headlines show as published). `deleting the ai model
+  succeeds quietly` now waits up to 5 s for the delete, which runs on `Dispatchers.IO` (it failed once on a busy
+  machine). Instrumented tests not run for this step.
+- **Tests (2026-12-17):** 732 unit tests pass (12 skipped, including `AiPromptBenchExportTest`) after thinking was
+  switched off by default (104C) and the prompt went lean (106A; a new `AiSignalScorerTest` case pins it).
+- **Tests for 98/99 (2026-12-16):** 730 unit tests pass (11 skipped) and `assembleDebug` builds. The 13 new ones:
+  `LocalModelServiceTest` 6 (backend remembered and expected, a GPU start in progress isn't a crash, space needed
+  after a partial download, check order, the real checks), `SettingsViewModelTest` 3, `OnboardingViewModelTest` 2,
+  `AiModelTextTest` 2. On the `4GB_Ram` emulator started with 4 GB (`-memory 4096 -no-snapshot`; its saved setting is
+  2 GB) all 74 instrumented tests pass, 2 skipped (`LocalModelServiceLiveTest` and `AiScoreOnDeviceMeasurementTest`,
+  which need the model on the device), including the new "Runs on" and "Not on Wi-Fi" checks.
+- **Device-test fix:** `app/build.gradle.kts` hooked `pushAiModel` into `connectedDebugAndroidTest` with
+  `hasProperty("pushAiModel")`, which was always true (Gradle exposes the task of that name as a project property), so
+  every device run tried to push the model; it now checks `providers.gradleProperty("pushAiModel")`, so only
+  `-PpushAiModel` adds the push (the old `-x pushLocalTranslationModel` workaround is not needed).
+
 ## Owner reminders
 - **Cloud AI option (asked 2026-12-16, answer 84):** phones that can't run Gemma 4 E2B will get a cloud AI option later. Not built yet; remind the owner when the Gemma 4 E2B swap lands and at each phase review.
+
+- **TODO, mid to late 2027 (asked 2026-12-18, answer 108B):** the paper autopilot buys on the AI score's Buy but sells
+  only on the badge's 3-of-7 Sell, because the lab's §16 found the AI's Sells didn't help (33 Sells, +5.64% over 63 days
+  vs the average stock [−8.32, +19.31]). In about 6 to 12 months, update the on-device AI model and re-run §16
+  (`forecast-lab/scripts/predict16.py`) to see whether its Sells help; if so, let the autopilot sell on them. A frontier
+  model did no better (lab §17, 2026-12-18: Claude Opus 5.5 +0.028 [−0.073, +0.138], its 27 Sells +4.90% over 63 days),
+  but it recognized the company in 18 of 30 hidden prompts, so the clean version needs data from after its training.
+  Inline: the TODO in `AiSignalScorer`.
+- **TODO, once the Alpaca and Finnhub keys and P2's data are in (answer 109A, 2026-12-18):** a forward test free of
+  hindsight: every trading day both models (Gemma on the phone's prompt, and a frontier model such as Claude Opus
+  through `claude -p` with no tools) score a fixed list of about 100–200 stocks with news, the scores are saved, and
+  each is checked once its 3 months have passed (first results about 3 months in), with the measures of lab §16–§17.
 
 ## Original Open TODOs
 - Stock detail follow action placeholder in `app/src/main/java/com/example/stocksignal/ui/stockdetail/StockDetailScreen.kt`.
@@ -662,7 +764,8 @@ From the code review of `b2877c3` (the owner's answers 1A and 2A); lab evidence 
 - `IndicatorAlertEvaluator` — 8-metric threshold crossover detection.
 - `RangeBandCalculator` (RangeBand.kt) — likely-range band and unusual-move flag from up to 5 years of daily closes.
 - `ScoringBars` — which bars the score uses (intraday for Hours/Days, the daily window for Weeks/Months/Years).
-- `AiSignalScorer` — Gemma3-1B-IT prompt building, caching, response parsing.
+- `AiSignalScorer` — Gemma 4 E2B prompt building, thinking budget, caching, response parsing.
+- `LocalModelService` / `LocalModelSpec` (package `data/translation`, name kept) — the pinned on-device model: download, check, GPU/CPU start, generation.
 
 ### Data
 - `StockRepository` — data fetch, caching, intraday accumulation, premarket candles.

@@ -4,6 +4,8 @@ import android.content.Context
 import android.os.Build
 import android.util.Log
 import com.example.stocksignal.core.ExternalExecutionGate
+import com.example.stocksignal.data.translation.LocalModelService.BackendStatus
+import com.example.stocksignal.data.translation.LocalModelService.DownloadCheck
 import io.mockk.every
 import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
@@ -27,7 +29,7 @@ import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [Build.VERSION_CODES.TIRAMISU])
-class NewsTranslationServiceTest {
+class LocalModelServiceTest {
 
     private lateinit var context: Context
     private lateinit var server: MockWebServer
@@ -70,7 +72,7 @@ class NewsTranslationServiceTest {
         spec: LocalModelSpec = spec(),
         factory: LocalLlmRuntimeFactory = FakeRuntimeFactory(),
         gpu: (() -> Boolean)? = { false }
-    ) = NewsTranslationService(context, factory, ExternalExecutionGate(), spec, gpu)
+    ) = LocalModelService(context, factory, ExternalExecutionGate(), spec, gpu)
 
     private fun writeModel(bytes: ByteArray = payload): File =
         File(modelDir.apply { mkdirs() }, "test-model.litertlm").apply { writeBytes(bytes) }
@@ -280,7 +282,7 @@ class NewsTranslationServiceTest {
     }
 
     @Test
-    fun `gpu failure falls back to the cpu with a warning`() = runTest {
+    fun `gpu failure falls back to the cpu and remembers it`() = runTest {
         writeModel()
         val factory = FakeRuntimeFactory(failOn = setOf(LlmBackend.GPU))
         val service = service(factory = factory, gpu = { true })
@@ -288,9 +290,50 @@ class NewsTranslationServiceTest {
         assertEquals("ok", service.generateLocalResponse("hi", 0f, 1))
 
         assertEquals(listOf(LlmBackend.GPU, LlmBackend.CPU), factory.configs.map { it.backend })
-        assertEquals("GPU unavailable; the AI model runs on the CPU (slower).", service.consumeWarningMessage())
-        assertNull(service.consumeWarningMessage())
+        assertEquals(BackendStatus(LlmBackend.CPU, confirmed = true), service.getBackendStatus())
         assertFalse(File(modelDir, "test-model.litertlm.gpu-starting").exists())
+    }
+
+    @Test
+    fun `backend is expected until a start uses it, remembered, and forgotten on delete`() = runTest {
+        writeModel()
+        val service = service(gpu = { true })
+        assertEquals(BackendStatus(LlmBackend.GPU, confirmed = false), service.getBackendStatus())
+
+        service.generateLocalResponse("hi", 0f, 1)
+        assertEquals(BackendStatus(LlmBackend.GPU, confirmed = true), service.getBackendStatus())
+        // Remembered for the next app start.
+        assertEquals(BackendStatus(LlmBackend.GPU, confirmed = true), service(gpu = { true }).getBackendStatus())
+
+        assertTrue(service.deleteLocalModel())
+        assertEquals(BackendStatus(LlmBackend.GPU, confirmed = false), service.getBackendStatus())
+    }
+
+    @Test
+    fun `expected backend follows the gpu checks and marks`() {
+        assertEquals(BackendStatus(LlmBackend.CPU, confirmed = false), service(gpu = { false }).getBackendStatus())
+        // A start mark left by an earlier process means that GPU start crashed.
+        File(modelDir.apply { mkdirs() }, "test-model.litertlm.gpu-starting").writeText("")
+        assertEquals(BackendStatus(LlmBackend.CPU, confirmed = false), service(gpu = { true }).getBackendStatus())
+        File(modelDir, "test-model.litertlm.gpu-starting").delete()
+        File(modelDir, "test-model.litertlm.gpu-crashed").writeText("")
+        assertEquals(BackendStatus(LlmBackend.CPU, confirmed = false), service(gpu = { true }).getBackendStatus())
+        // An unknown remembered name counts as nothing remembered.
+        context.getSharedPreferences("local_model_check", Context.MODE_PRIVATE).edit().putString("backend", "NPU").commit()
+        assertEquals(BackendStatus(LlmBackend.CPU, confirmed = false), service(gpu = { true }).getBackendStatus())
+    }
+
+    @Test
+    fun `a gpu start in progress is not mistaken for a crash`() = runTest {
+        writeModel()
+        var seenDuringStart: BackendStatus? = null
+        lateinit var service: LocalModelService
+        val factory = FakeRuntimeFactory(onCreate = { seenDuringStart = service.getBackendStatus() })
+        service = service(factory = factory, gpu = { true })
+
+        service.generateLocalResponse("hi", 0f, 1)
+
+        assertEquals(BackendStatus(LlmBackend.GPU, confirmed = false), seenDuringStart)
     }
 
     @Test
@@ -335,7 +378,6 @@ class NewsTranslationServiceTest {
         assertFalse(service.isLocalModelUsable())
         assertEquals("The Test model AI model is not usable on this device.", service.getLocalModelIncompatibilityMessage())
         assertNull(service.generateLocalResponse("again", 0f, 1))
-        assertNull(service.translateWithLocalModel("cześć"))
         assertTrue(service.deleteLocalModel())
         assertFalse(service.isLocalModelIncompatible())
     }
@@ -360,29 +402,41 @@ class NewsTranslationServiceTest {
     }
 
     @Test
-    fun `translation parses json and retries once`() = runTest {
-        writeModel()
-        val factory = FakeRuntimeFactory(answers = ArrayDeque(listOf("not json", "{\"englishTranslation\":\"Hello\"}")))
-        assertEquals("Hello", service(factory = factory).translateWithLocalModel("Cześć"))
-
-        val raw = FakeRuntimeFactory(answers = ArrayDeque(listOf("```json {\u201CenglishTranslation\u201D:\u201CHi\u201D} ```")))
-        assertEquals("Hi", service(factory = raw).translateWithLocalModel("Cześć"))
-
-        val plain = FakeRuntimeFactory(answers = ArrayDeque(listOf("nope", "<model_turn>Hi there</model_turn>")))
-        assertEquals("Hi there", service(factory = plain).translateWithLocalModel("Cześć"))
-
-        val blank = FakeRuntimeFactory(answers = ArrayDeque(listOf("")))
-        assertNull(service(factory = blank).translateWithLocalModel("Cześć"))
-
-        val badJson = FakeRuntimeFactory(answers = ArrayDeque(listOf("{bad}", "{\"englishTranslation\":\"\"}")))
-        assertEquals("{\"englishTranslation\":\"\"}", service(factory = badJson).translateWithLocalModel("x"))
-    }
-
-    @Test
     fun `storage and wifi checks never throw`() {
         val service = service()
         assertFalse(service.hasEnoughStorage(Long.MAX_VALUE))
         service.isOnWifi() // Robolectric's network varies; it must simply not throw
+    }
+
+    @Test
+    fun `required space leaves out what a partial download already has`() {
+        val part = File(modelDir.apply { mkdirs() }, "test-model.litertlm.part")
+        part.writeBytes(payload.copyOf(10))
+        assertEquals(30L - 10 + 6, service().getLocalModelRequiredBytes())
+        part.writeBytes(ByteArray(40))
+        assertEquals(6L, service().getLocalModelRequiredBytes())
+    }
+
+    @Test
+    fun `free space comes first, then wi-fi`() {
+        assertEquals(DownloadCheck.READY, LocalModelService.downloadCheck(alreadyDownloaded = true, enoughSpace = false, onWifi = false))
+        assertEquals(DownloadCheck.NOT_ENOUGH_SPACE, LocalModelService.downloadCheck(alreadyDownloaded = false, enoughSpace = false, onWifi = false))
+        assertEquals(DownloadCheck.NOT_ON_WIFI, LocalModelService.downloadCheck(alreadyDownloaded = false, enoughSpace = true, onWifi = false))
+        assertEquals(DownloadCheck.READY, LocalModelService.downloadCheck(alreadyDownloaded = false, enoughSpace = true, onWifi = true))
+    }
+
+    @Test
+    fun `check before download uses the real checks and passes a downloaded model`() = runTest {
+        val service = service()
+        val expected = LocalModelService.downloadCheck(
+            alreadyDownloaded = false,
+            enoughSpace = service.hasEnoughStorage(service.getLocalModelRequiredBytes()),
+            onWifi = service.isOnWifi()
+        )
+        assertEquals(expected, service.checkBeforeDownload())
+
+        writeModel()
+        assertEquals(DownloadCheck.READY, service.checkBeforeDownload())
     }
 
     private fun sha256(bytes: ByteArray): String =
@@ -390,23 +444,23 @@ class NewsTranslationServiceTest {
 
     private class FakeRuntimeFactory(
         private val answer: String = "ok",
-        private val answers: ArrayDeque<String>? = null,
         private val failOn: Set<LlmBackend> = emptySet(),
-        private val generateError: Exception? = null
+        private val generateError: Exception? = null,
+        private val onCreate: () -> Unit = {}
     ) : LocalLlmRuntimeFactory {
         val configs = mutableListOf<LocalLlmRuntimeConfig>()
         val runtimes = mutableListOf<FakeRuntime>()
 
         override fun create(config: LocalLlmRuntimeConfig): LocalLlmRuntime {
             configs += config
+            onCreate()
             if (config.backend in failOn) throw IllegalStateException("LiteRT init failed on ${config.backend}")
-            return FakeRuntime(answer, answers, generateError).also { runtimes += it }
+            return FakeRuntime(answer, generateError).also { runtimes += it }
         }
     }
 
     private class FakeRuntime(
         private val answer: String,
-        private val answers: ArrayDeque<String>?,
         private val generateError: Exception?
     ) : LocalLlmRuntime {
         val prompts = mutableListOf<String>()
@@ -417,7 +471,7 @@ class NewsTranslationServiceTest {
             prompts += prompt
             samplings += sampling
             generateError?.let { throw it }
-            return answers?.removeFirstOrNull() ?: answer
+            return answer
         }
 
         override fun close() {

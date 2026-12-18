@@ -19,7 +19,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONObject
 
 /**
  * Downloads, checks and runs the on-device model ([LocalModelSpec], Gemma 4 E2B since 2026-12-16) for the AI score.
@@ -27,10 +26,13 @@ import org.json.JSONObject
  * - The download is pinned: size and SHA-256 must match, and an interrupted download resumes from its `.part` file.
  * - A checked file is remembered (size, time, hash) so the 2.6 GB file isn't hashed again at every app start.
  * - The GPU is tried first, then the CPU. A GPU start that never returned (a native crash takes the process down
- *   before any catch) leaves a mark beside the model, and the GPU is not tried again for it.
+ *   before any catch) leaves a mark beside the model, and the GPU is not tried again for it. The backend of the last
+ *   start is remembered for Settings' "Runs on" line ([getBackendStatus]).
+ * - Before a download the app checks free space (too little stops it) and Wi-Fi (mobile data asks first):
+ *   [checkBeforeDownload].
  */
 @Singleton
-class NewsTranslationService internal constructor(
+class LocalModelService internal constructor(
     private val context: Context,
     private val runtimeFactory: LocalLlmRuntimeFactory,
     private val executionGate: ExternalExecutionGate,
@@ -72,9 +74,7 @@ class NewsTranslationService internal constructor(
     @Volatile private var modelIncompatible: Boolean = false
     @Volatile private var localModelIncompatibilityMessage: String? = null
     @Volatile private var cachedOpenClAvailable: Boolean? = null
-    @Volatile private var warnedGpuFallback: Boolean = false
-    @Volatile private var pendingWarningMessage: String? = null
-    private val warningLock = Any()
+    @Volatile private var gpuStartInProgress: Boolean = false
 
     /** True when the model file is present, the right size and its SHA-256 matches. */
     suspend fun isLocalModelAvailable(): Boolean = isModelVerified()
@@ -87,8 +87,34 @@ class NewsTranslationService internal constructor(
         return isModelVerified()
     }
 
-    /** Free space the download needs: the file plus 20%. */
-    fun getLocalModelRequiredBytes(): Long = modelSpec.expectedBytes * 12 / 10
+    /** Free space the download still needs: what is left of the file after any partial download, plus 20% of it. */
+    fun getLocalModelRequiredBytes(): Long {
+        val partBytes = if (partFile.exists()) partFile.length().coerceAtMost(modelSpec.expectedBytes) else 0L
+        return modelSpec.expectedBytes - partBytes + modelSpec.expectedBytes / 5
+    }
+
+    /** What to do before downloading (answer 98): free space must be there; off Wi-Fi the user is asked first. */
+    suspend fun checkBeforeDownload(): DownloadCheck = withContext(Dispatchers.IO) {
+        downloadCheck(
+            alreadyDownloaded = isModelVerified(),
+            enoughSpace = hasEnoughStorage(getLocalModelRequiredBytes()),
+            onWifi = isOnWifi()
+        )
+    }
+
+    /**
+     * Where the model runs (answer 99): the backend of its last start, remembered until the model is deleted, or else
+     * the one its next start will try ([BackendStatus.confirmed] false).
+     */
+    fun getBackendStatus(): BackendStatus {
+        val remembered = checkPrefs.getString(KEY_BACKEND, null)
+            ?.let { name -> LlmBackend.values().firstOrNull { it.name == name } }
+        if (remembered != null) return BackendStatus(remembered, confirmed = true)
+        // A GPU start mark left by an earlier process means that start crashed; the next start will use the CPU.
+        val crashedBefore = gpuStartingMark.exists() && !gpuStartInProgress
+        val expected = if (crashedBefore || gpuBlockReason() != null) LlmBackend.CPU else LlmBackend.GPU
+        return BackendStatus(expected, confirmed = false)
+    }
 
     fun getLocalModelExpectedBytes(): Long = modelSpec.expectedBytes
 
@@ -102,14 +128,6 @@ class NewsTranslationService internal constructor(
     fun isLocalModelIncompatible(): Boolean = modelIncompatible
 
     fun getLocalModelIncompatibilityMessage(): String? = localModelIncompatibilityMessage
-
-    fun consumeWarningMessage(): String? {
-        synchronized(warningLock) {
-            val message = pendingWarningMessage
-            pendingWarningMessage = null
-            return message
-        }
-    }
 
     fun hasEnoughStorage(minBytes: Long): Boolean {
         return try {
@@ -258,33 +276,6 @@ class NewsTranslationService internal constructor(
             Log.e(TAG, "Failed to delete the AI model.", e)
             false
         }
-    }
-
-    suspend fun translateWithLocalModel(input: String): String? {
-        if (isLocalModelIncompatible()) {
-            Log.w(TAG, "Local model incompatible; skipping local translation.")
-            return null
-        }
-        val prompt = buildTranslationPrompt(input)
-        val response = generateLocalResponse(
-            prompt = prompt,
-            temperature = 0.2f,
-            topK = 40,
-            topP = DEFAULT_TOP_P
-        )
-        val parsed = response?.let { parseTranslationJson(it) }
-        if (parsed != null) return parsed
-        if (response.isNullOrBlank()) return null
-        Log.w(TAG, "Translation response did not match JSON schema; retrying once.")
-        val retryPrompt = buildTranslationRetryPrompt(input)
-        val retryResponse = generateLocalResponse(
-            prompt = retryPrompt,
-            temperature = 0.2f,
-            topK = 40,
-            topP = DEFAULT_TOP_P
-        )
-        val retryParsed = retryResponse?.let { parseTranslationJson(it) }
-        return retryParsed ?: retryResponse?.let { stripTurnTags(it).trim() }
     }
 
     /**
@@ -446,7 +437,7 @@ class NewsTranslationService internal constructor(
     private fun createRuntime(config: LocalLlmRuntimeConfig): LocalLlmRuntime? {
         if (config.backend == LlmBackend.CPU) {
             return try {
-                runtimeFactory.create(config)
+                runtimeFactory.create(config).also { rememberBackend(LlmBackend.CPU) }
             } catch (cpuError: Exception) {
                 Log.e(TAG, "Failed to initialize the LiteRT-LM runtime on the CPU.", cpuError)
                 markModelIncompatible(cpuError)
@@ -454,15 +445,16 @@ class NewsTranslationService internal constructor(
             }
         }
         return try {
+            gpuStartInProgress = true
             gpuStartingMark.writeBytes(ByteArray(0))
             try {
-                runtimeFactory.create(config)
+                runtimeFactory.create(config).also { rememberBackend(LlmBackend.GPU) }
             } finally {
                 gpuStartingMark.delete()
+                gpuStartInProgress = false
             }
         } catch (gpuError: Exception) {
             Log.e(TAG, "GPU runtime init failed; falling back to the CPU.", gpuError)
-            notifyGpuFallbackOnce()
             createRuntime(config.copy(backend = LlmBackend.CPU))
         }
     }
@@ -472,20 +464,28 @@ class NewsTranslationService internal constructor(
             // The last GPU start never returned: the process died in native code. Don't try the GPU again.
             gpuStartingMark.renameTo(gpuCrashedMark)
         }
+        val reason = gpuBlockReason()
+        if (reason != null) {
+            Log.w(TAG, "Using the CPU for the AI model: $reason.")
+            return LlmBackend.CPU
+        }
+        return LlmBackend.GPU
+    }
+
+    /** Why the GPU won't be tried, or null when it will be. */
+    private fun gpuBlockReason(): String? {
         val override = gpuSupportedOverride
-        val reason = when {
+        return when {
             gpuCrashedMark.exists() -> "an earlier GPU start crashed"
             override != null -> if (override()) null else "GPU not offered"
             isProbablyEmulator() -> "emulator detected"
             !isOpenClAvailable() -> "OpenCL not available"
             else -> null
         }
-        if (reason != null) {
-            Log.w(TAG, "Using the CPU for the AI model: $reason.")
-            notifyGpuFallbackOnce()
-            return LlmBackend.CPU
-        }
-        return LlmBackend.GPU
+    }
+
+    private fun rememberBackend(backend: LlmBackend) {
+        checkPrefs.edit().putString(KEY_BACKEND, backend.name).apply()
     }
 
     private fun isProbablyEmulator(): Boolean {
@@ -549,78 +549,21 @@ class NewsTranslationService internal constructor(
         localRuntime = null
     }
 
-    private fun notifyGpuFallbackOnce() {
-        if (warnedGpuFallback) return
-        warnedGpuFallback = true
-        synchronized(warningLock) {
-            pendingWarningMessage = "GPU unavailable; the AI model runs on the CPU (slower)."
-        }
+    /** The result of [checkBeforeDownload]. */
+    enum class DownloadCheck {
+        /** Go ahead (also when the model is already downloaded: the download then returns at once). */
+        READY,
+        /** Too little free space: don't start. */
+        NOT_ENOUGH_SPACE,
+        /** Not on Wi-Fi: ask before using mobile data. */
+        NOT_ON_WIFI
     }
 
-    private fun buildTranslationPrompt(input: String): String {
-        return buildString {
-            appendLine("<user_turn>")
-            appendLine("Translate the Polish text to English.")
-            appendLine("Reply ONLY with one-line JSON exactly like:")
-            appendLine("{\"englishTranslation\":\"<english>\"}")
-            appendLine("No extra words.")
-            appendLine("End with </model_turn>.")
-            appendLine("Polish: $input")
-            appendLine("</user_turn>")
-            append("<model_turn>")
-        }
-    }
-
-    private fun buildTranslationRetryPrompt(input: String): String {
-        return buildString {
-            appendLine("<user_turn>")
-            appendLine("Your previous response was invalid JSON.")
-            appendLine("Reply ONLY with one-line JSON exactly like:")
-            appendLine("{\"englishTranslation\":\"<english>\"}")
-            appendLine("No extra words.")
-            appendLine("End with </model_turn>.")
-            appendLine("Polish: $input")
-            appendLine("</user_turn>")
-            append("<model_turn>")
-        }
-    }
-
-    private fun parseTranslationJson(raw: String): String? {
-        val normalized = normalizeTranslationJson(raw) ?: return null
-        return try {
-            val json = JSONObject(normalized)
-            val translation = json.optString("englishTranslation").trim()
-            translation.ifBlank { null }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to parse translation JSON: ${e.message}")
-            null
-        }
-    }
-
-    private fun normalizeTranslationJson(raw: String): String? {
-        val stripped = stripTurnTags(raw)
-            .replace("```json", "", ignoreCase = true)
-            .replace("```", "")
-            .trim()
-        val start = stripped.indexOf('{')
-        val end = stripped.lastIndexOf('}')
-        if (start == -1 || end <= start) return null
-        return stripped.substring(start, end + 1)
-            .replace("“", "\"")
-            .replace("”", "\"")
-            .replace("’", "'")
-    }
-
-    private fun stripTurnTags(raw: String): String {
-        return raw
-            .replace("<user_turn>", "", ignoreCase = true)
-            .replace("</user_turn>", "", ignoreCase = true)
-            .replace("<model_turn>", "", ignoreCase = true)
-            .replace("</model_turn>", "", ignoreCase = true)
-    }
+    /** [backend] the model runs on; [confirmed] when a start really used it, false for the backend the next start will try. */
+    data class BackendStatus(val backend: LlmBackend, val confirmed: Boolean)
 
     companion object {
-        private const val TAG = "NewsTranslationService"
+        private const val TAG = "LocalModelService"
         private const val LOCAL_MODEL_DIR_NAME = "llm"
         private const val RUNTIME_CACHE_DIR_NAME = "cache"
         private const val CHECK_PREFS = "local_model_check"
@@ -628,6 +571,7 @@ class NewsTranslationService internal constructor(
         private const val KEY_MODIFIED = "last_modified"
         private const val KEY_SHA = "sha256"
         private const val KEY_VALID = "valid"
+        private const val KEY_BACKEND = "backend"
         private const val HTTP_PARTIAL_CONTENT = 206
         private const val MAX_TOP_K = 40
         private const val DEFAULT_TOP_P = 0.95f
@@ -638,5 +582,13 @@ class NewsTranslationService internal constructor(
         private const val TOKEN_MARGIN = 64
         private const val MIN_INPUT_TOKENS = 256
         private const val CHARS_PER_TOKEN = 1.8
+
+        /** Free space comes first (it stops the download), then Wi-Fi (it only asks). */
+        internal fun downloadCheck(alreadyDownloaded: Boolean, enoughSpace: Boolean, onWifi: Boolean): DownloadCheck = when {
+            alreadyDownloaded -> DownloadCheck.READY
+            !enoughSpace -> DownloadCheck.NOT_ENOUGH_SPACE
+            !onWifi -> DownloadCheck.NOT_ON_WIFI
+            else -> DownloadCheck.READY
+        }
     }
 }

@@ -69,7 +69,6 @@ class PremarketQuoteRunnerTest {
         signalSensitivity = SignalSensitivity(25, 60, -60),
         selectedChartRange = ChartRange.ONE_DAY,
         immediatePostsEnabled = false,
-        offlineTranslationEnabled = false,
         onboardingCompleted = true,
         holdingPeriod = HoldingPeriod.MONTHS
     )

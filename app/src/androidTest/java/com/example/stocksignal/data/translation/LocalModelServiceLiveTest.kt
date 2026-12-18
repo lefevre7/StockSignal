@@ -17,13 +17,13 @@ import org.junit.runner.RunWith
  * `./gradlew pushAiModel -PaiModelPath=...`); skipped otherwise.
  */
 @RunWith(AndroidJUnit4::class)
-class NewsTranslationServiceLiveTest {
+class LocalModelServiceLiveTest {
 
     @Test
     fun answersWithTheOnDeviceModel() {
         runBlocking {
             val context = ApplicationProvider.getApplicationContext<Context>()
-            val service = NewsTranslationService(
+            val service = LocalModelService(
                 context,
                 LiteRtLlmRuntimeFactory(),
                 ExternalExecutionGate(),
@@ -39,7 +39,7 @@ class NewsTranslationServiceLiveTest {
             )
             assertNotNull("The model should answer", answer)
             assertTrue("The answer should not be empty", answer!!.isNotBlank())
-            Log.i("NewsTranslationServiceLiveTest", "Answer: $answer")
+            Log.i("LocalModelServiceLiveTest", "Answer: $answer")
         }
     }
 }

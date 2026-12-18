@@ -12,7 +12,10 @@ import com.example.stocksignal.data.settings.SettingsRepository
 import com.example.stocksignal.data.settings.SignalSensitivity
 import com.example.stocksignal.data.settings.SnoozeDurationOption
 import com.example.stocksignal.data.stooq.network.StooqRequestBlocker
-import com.example.stocksignal.data.translation.NewsTranslationService
+import com.example.stocksignal.data.translation.LlmBackend
+import com.example.stocksignal.data.translation.LocalModelService
+import com.example.stocksignal.data.translation.LocalModelService.BackendStatus
+import com.example.stocksignal.data.translation.LocalModelService.DownloadCheck
 import com.example.stocksignal.domain.model.ChartRange
 import com.example.stocksignal.notifications.NotificationDiagnosticsRepository
 import com.example.stocksignal.notifications.NotificationScheduler
@@ -57,7 +60,7 @@ class SettingsViewModelTest {
     private val notificationScheduler = mockk<NotificationScheduler>()
     private val diagnosticsRepository = mockk<NotificationDiagnosticsRepository>()
     private val stooqRequestBlocker = mockk<StooqRequestBlocker>()
-    private val translationService = mockk<NewsTranslationService>()
+    private val localModelService = mockk<LocalModelService>()
 
     private lateinit var settingsFlow: MutableStateFlow<AppSettings>
 
@@ -103,9 +106,6 @@ class SettingsViewModelTest {
         coEvery { settingsRepository.setImmediatePostsEnabled(any()) } answers {
             settingsFlow.value = settingsFlow.value.copy(immediatePostsEnabled = firstArg())
         }
-        coEvery { settingsRepository.setOfflineTranslationEnabled(any()) } answers {
-            settingsFlow.value = settingsFlow.value.copy(offlineTranslationEnabled = firstArg())
-        }
         coEvery { settingsRepository.setAiThinkingEnabled(any()) } answers {
             settingsFlow.value = settingsFlow.value.copy(aiThinkingEnabled = firstArg())
         }
@@ -137,12 +137,14 @@ class SettingsViewModelTest {
 
         every { stooqRequestBlocker.clearBlock() } just runs
 
-        every { translationService.getLocalModelFilePath() } returns "/tmp/stocksignal-missing-model.litertlm"
-        every { translationService.deleteLocalModel() } returns true
-        coEvery { translationService.downloadLocalModel(any()) } answers {
+        every { localModelService.getLocalModelFilePath() } returns "/tmp/stocksignal-missing-model.litertlm"
+        every { localModelService.deleteLocalModel() } returns true
+        coEvery { localModelService.downloadLocalModel(any()) } answers {
             firstArg<(Int) -> Unit>().invoke(100)
             true
         }
+        coEvery { localModelService.checkBeforeDownload() } returns DownloadCheck.READY
+        every { localModelService.getBackendStatus() } returns BackendStatus(LlmBackend.GPU, confirmed = false)
     }
 
     @After
@@ -151,8 +153,7 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun `init force-enables offline translation and loads stooq block message`() = runTest(mainDispatcherRule.dispatcher) {
-        settingsFlow.value = testSettings(offlineTranslationEnabled = false)
+    fun `init loads stooq block message`() = runTest(mainDispatcherRule.dispatcher) {
         val blockedUntil = System.currentTimeMillis() + 60_000
         coEvery { diagnosticsRepository.getStooqBlockedInfo() } returns
             NotificationDiagnosticsRepository.StooqBlockedInfo(
@@ -165,8 +166,6 @@ class SettingsViewModelTest {
         startUiStateCollection(viewModel)
         advanceUntilIdle()
 
-        coVerify { settingsRepository.setOfflineTranslationEnabled(true) }
-        assertTrue(viewModel.uiState.value.settings.offlineTranslationEnabled)
         assertEquals(
             "Requests paused until tomorrow at 07:24.",
             viewModel.uiState.value.stooqBlockedMessage
@@ -199,8 +198,6 @@ class SettingsViewModelTest {
         advanceUntilIdle()
         viewModel.setImmediatePostsEnabled(true)
         advanceUntilIdle()
-        viewModel.setOfflineTranslationEnabled(false)
-        advanceUntilIdle()
 
         val state = viewModel.uiState.value.settings
         assertEquals(HoldingPeriod.YEARS, state.holdingPeriod)
@@ -213,7 +210,6 @@ class SettingsViewModelTest {
         assertEquals(DayOfWeek.FRIDAY, state.weeklyDay)
         assertEquals(SnoozeDurationOption.FIVE_HOURS, state.snoozeDuration)
         assertTrue(state.immediatePostsEnabled)
-        assertFalse(state.offlineTranslationEnabled)
         assertEquals("Signal sensitivity updated", viewModel.uiState.value.toastMessage)
         assertNull(viewModel.uiState.value.errorMessage)
     }
@@ -250,10 +246,10 @@ class SettingsViewModelTest {
     fun `model helpers and download flows reflect filesystem and failures`() = runTest(mainDispatcherRule.dispatcher) {
         val tempFile = File.createTempFile("stocksignal-model", ".litertlm")
         try {
-            every { translationService.getLocalModelFilePath() } returns tempFile.absolutePath
-            every { translationService.deleteLocalModel() } returns false
-            every { translationService.getLocalModelLabel() } returns "Gemma 4 E2B"
-            coEvery { translationService.downloadLocalModel(any()) } answers {
+            every { localModelService.getLocalModelFilePath() } returns tempFile.absolutePath
+            every { localModelService.deleteLocalModel() } returns false
+            every { localModelService.getLocalModelLabel() } returns "Gemma 4 E2B"
+            coEvery { localModelService.downloadLocalModel(any()) } answers {
                 firstArg<(Int) -> Unit>().invoke(25)
                 firstArg<(Int) -> Unit>().invoke(100)
                 true
@@ -289,18 +285,77 @@ class SettingsViewModelTest {
         val viewModel = createViewModel()
         startUiStateCollection(viewModel)
         advanceUntilIdle()
-        assertTrue(viewModel.uiState.value.settings.aiThinkingEnabled)
+        assertFalse(viewModel.uiState.value.settings.aiThinkingEnabled)
 
-        viewModel.setAiThinkingEnabled(false)
+        viewModel.setAiThinkingEnabled(true)
         advanceUntilIdle()
-        waitUntil { !viewModel.uiState.value.settings.aiThinkingEnabled }
-        coVerify { settingsRepository.setAiThinkingEnabled(false) }
+        waitUntil { viewModel.uiState.value.settings.aiThinkingEnabled }
+        coVerify { settingsRepository.setAiThinkingEnabled(true) }
 
         coEvery { settingsRepository.setAiThinkingEnabled(any()) } throws IllegalStateException("disk full")
-        viewModel.setAiThinkingEnabled(true)
+        viewModel.setAiThinkingEnabled(false)
         advanceUntilIdle()
         waitUntil { viewModel.uiState.value.errorMessage != null }
         assertEquals("Failed to save the thinking setting: disk full", viewModel.uiState.value.errorMessage)
+    }
+
+    @Test
+    fun `off wi-fi the download asks first, then runs or stops`() = runTest(mainDispatcherRule.dispatcher) {
+        coEvery { localModelService.checkBeforeDownload() } returns DownloadCheck.NOT_ON_WIFI
+        val viewModel = createViewModel()
+        startUiStateCollection(viewModel)
+        advanceUntilIdle()
+
+        viewModel.downloadModel()
+        advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.askMobileDataForModel)
+        coVerify(exactly = 0) { localModelService.downloadLocalModel(any()) }
+
+        viewModel.cancelMobileDataDownload()
+        advanceUntilIdle()
+        assertFalse(viewModel.uiState.value.askMobileDataForModel)
+        coVerify(exactly = 0) { localModelService.downloadLocalModel(any()) }
+
+        viewModel.downloadModel()
+        advanceUntilIdle()
+        viewModel.downloadModelOnMobileData()
+        advanceUntilIdle()
+        assertFalse(viewModel.uiState.value.askMobileDataForModel)
+        assertEquals("Model downloaded successfully", viewModel.uiState.value.toastMessage)
+        coVerify(exactly = 1) { localModelService.downloadLocalModel(any()) }
+    }
+
+    @Test
+    fun `too little free space stops the download with the space it needs`() = runTest(mainDispatcherRule.dispatcher) {
+        coEvery { localModelService.checkBeforeDownload() } returns DownloadCheck.NOT_ENOUGH_SPACE
+        every { localModelService.getLocalModelRequiredBytes() } returns 3_105_777_254L
+        val viewModel = createViewModel()
+        startUiStateCollection(viewModel)
+        advanceUntilIdle()
+
+        viewModel.downloadModel()
+        advanceUntilIdle()
+
+        assertEquals("Not enough free space: the AI model needs 3.1 GB free.", viewModel.uiState.value.errorMessage)
+        assertFalse(viewModel.uiState.value.isDownloadingModel)
+        coVerify(exactly = 0) { localModelService.downloadLocalModel(any()) }
+    }
+
+    @Test
+    fun `runs-on line shows the remembered backend and refreshes after a delete`() = runTest(mainDispatcherRule.dispatcher) {
+        every { localModelService.getBackendStatus() } returns BackendStatus(LlmBackend.CPU, confirmed = true)
+        val viewModel = createViewModel()
+        startUiStateCollection(viewModel)
+        advanceUntilIdle()
+        // Read on Dispatchers.IO, a real thread that advanceUntilIdle doesn't wait for.
+        waitUntil(timeoutMillis = 5_000) { viewModel.uiState.value.modelRunsOn != null }
+        assertEquals("CPU (slower)", viewModel.uiState.value.modelRunsOn)
+
+        every { localModelService.getBackendStatus() } returns BackendStatus(LlmBackend.GPU, confirmed = false)
+        viewModel.deleteAiModel()
+        advanceUntilIdle()
+        waitUntil(timeoutMillis = 5_000) { viewModel.uiState.value.modelRunsOn == "GPU (expected)" }
+        assertEquals("GPU (expected)", viewModel.uiState.value.modelRunsOn)
     }
 
     @Test
@@ -310,7 +365,8 @@ class SettingsViewModelTest {
         advanceUntilIdle()
         viewModel.deleteAiModel()
         advanceUntilIdle()
-        io.mockk.verify { translationService.deleteLocalModel() }
+        // The delete runs on Dispatchers.IO, a real thread that advanceUntilIdle doesn't wait for.
+        io.mockk.verify(timeout = 5_000) { localModelService.deleteLocalModel() }
         assertNull(viewModel.uiState.value.errorMessage)
     }
 
@@ -443,7 +499,7 @@ class SettingsViewModelTest {
             notificationScheduler = notificationScheduler,
             diagnosticsRepository = diagnosticsRepository,
             stooqRequestBlocker = stooqRequestBlocker,
-            translationService = translationService
+            localModelService = localModelService
         )
     }
 
@@ -466,8 +522,7 @@ class SettingsViewModelTest {
     }
 
     private fun testSettings(
-        frequency: NotificationFrequency = NotificationFrequency.THREE_PER_DAY,
-        offlineTranslationEnabled: Boolean = true
+        frequency: NotificationFrequency = NotificationFrequency.THREE_PER_DAY
     ): AppSettings {
         return AppSettings(
             frequency = frequency,
@@ -516,7 +571,6 @@ class SettingsViewModelTest {
             ),
             selectedChartRange = ChartRange.SIX_MONTH,
             immediatePostsEnabled = false,
-            offlineTranslationEnabled = offlineTranslationEnabled,
             onboardingCompleted = true,
             holdingPeriod = HoldingPeriod.MONTHS
         )

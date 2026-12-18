@@ -10,7 +10,6 @@ import com.example.stocksignal.data.repository.SignalsRepository
 import com.example.stocksignal.data.repository.StockRepository
 import com.example.stocksignal.data.settings.SettingsRepository
 import com.example.stocksignal.data.stooq.model.Result
-import com.example.stocksignal.data.translation.NewsTranslationService
 import com.example.stocksignal.domain.model.IndicatorAlertDefaults
 import com.example.stocksignal.domain.model.IndicatorAlertJson
 import com.example.stocksignal.domain.model.IndicatorAlertSetting
@@ -50,7 +49,6 @@ class StockDetailViewModel @Inject constructor(
     private val signalsRepository: SignalsRepository,
     private val watchlistRepository: WatchlistRepository,
     private val settingsRepository: SettingsRepository,
-    private val translationService: NewsTranslationService,
     private val intradayDataExporter: IntradayDataExporter,
     savedStateHandle: SavedStateHandle
 ) : ViewModel() {
@@ -68,9 +66,6 @@ class StockDetailViewModel @Inject constructor(
 
     /** True once this ticker's daily history has loaded or failed; until then a daily-bar score is pending. */
     private var dailyHistoryLoaded = false
-    private var localModelDownloadJob: Job? = null
-    private var pendingTranslation: PendingTranslation? = null
-    private val promptedTranslationTickers = mutableSetOf<String>()
 
     init {
         observeWatchlist()
@@ -94,7 +89,6 @@ class StockDetailViewModel @Inject constructor(
 
     fun setTicker(ticker: String) {
         if (ticker.isBlank() || ticker == _uiState.value.ticker) return
-        pendingTranslation = null
         _uiState.update {
             it.copy(
                 ticker = ticker,
@@ -109,18 +103,6 @@ class StockDetailViewModel @Inject constructor(
                 week52High = null,
                 week52Low = null,
                 news = emptyList(),
-                translationMessage = null,
-                translationToastMessage = null,
-                showTranslationPrompt = false,
-                translationPromptTitle = null,
-                translationPromptMessage = null,
-                translationPromptType = null,
-                translationDownloadProgress = null,
-                translationDownloadInProgress = false,
-                showTranslationRetry = false,
-                offlineTranslationEnabled = false,
-                localModelAvailable = false,
-                localModelIncompatible = false,
                 overviewError = null,
                 band = null,
                 unusualMove = null
@@ -374,13 +356,9 @@ class StockDetailViewModel @Inject constructor(
                             week52High = overview.week52High,
                             week52Low = overview.week52Low,
                             news = overview.news,
-                            translationMessage = null,
-                            translationToastMessage = null,
-                            showTranslationRetry = false,
                             overviewError = null
                         )
                     }
-                    translateNewsIfNeeded(ticker, overview.news)
                 }
                 is Result.Error -> {
                     _uiState.update {
@@ -391,507 +369,12 @@ class StockDetailViewModel @Inject constructor(
                             dividend = null,
                             week52High = null,
                             week52Low = null,
-                            news = emptyList(),
-                            translationMessage = null,
-                            translationToastMessage = null,
-                            showTranslationRetry = false
+                            news = emptyList()
                         )
                     }
                 }
             }
         }
-    }
-
-    fun dismissTranslationPrompt() {
-        val state = _uiState.value
-        if (state.translationDownloadInProgress &&
-            state.translationPromptType == TranslationPromptType.LOCAL_MODEL
-        ) {
-            _uiState.update { it.copy(showTranslationPrompt = false) }
-            return
-        }
-        pendingTranslation = null
-        _uiState.update {
-            it.copy(
-                showTranslationPrompt = false,
-                translationPromptTitle = null,
-                translationPromptMessage = null,
-                translationPromptType = null,
-                translationDownloadProgress = null,
-                translationDownloadInProgress = false
-            )
-        }
-    }
-
-    fun clearTranslationToast() {
-        _uiState.update { it.copy(translationToastMessage = null) }
-    }
-
-    fun requestOfflineModelDownload() {
-        val ticker = _uiState.value.ticker
-        if (ticker.isBlank()) return
-        val news = _uiState.value.news
-        if (news.isEmpty()) return
-        viewModelScope.launch {
-            try {
-                settingsRepository.setOfflineTranslationEnabled(true)
-                _uiState.update {
-                    it.copy(
-                        translationMessage = null,
-                        translationToastMessage = null,
-                        offlineTranslationEnabled = true
-                    )
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to enable offline translation before download.", e)
-                _uiState.update {
-                    it.copy(
-                        translationMessage = "Failed to enable offline translation.",
-                        showTranslationRetry = true
-                    )
-                }
-                return@launch
-            }
-            showLocalModelPrompt(ticker, news, forcePrompt = true)
-        }
-    }
-
-    fun retryTranslationDownload() {
-        val ticker = _uiState.value.ticker
-        if (ticker.isBlank()) return
-        val news = _uiState.value.news
-        if (news.isEmpty()) return
-        Log.d(TAG, "Manual retry for offline translation model download.")
-        viewModelScope.launch {
-            val currentState = _uiState.value
-            val offlineEnabled = resolveOfflineTranslationEnabled()
-            _uiState.update { it.copy(offlineTranslationEnabled = offlineEnabled) }
-            if (!offlineEnabled) {
-                Log.w(TAG, "Offline translation disabled; cannot download local model.")
-                _uiState.update {
-                    it.copy(
-                        translationMessage = "Enable offline translation in Settings to download the 1B model.",
-                        showTranslationPrompt = false,
-                        translationPromptTitle = null,
-                        translationPromptMessage = null,
-                        translationPromptType = null,
-                        translationDownloadProgress = null,
-                        translationDownloadInProgress = false,
-                        showTranslationRetry = false
-                    )
-                }
-                return@launch
-            }
-            if (currentState.showTranslationPrompt &&
-                currentState.translationPromptType == TranslationPromptType.LOCAL_MODEL &&
-                !currentState.translationDownloadInProgress
-            ) {
-                val pending = pendingTranslation
-                    ?: PendingTranslation(ticker, news, TranslationPromptType.LOCAL_MODEL)
-                pendingTranslation = pending
-                beginLocalModelDownload(pending)
-            } else {
-                showLocalModelPrompt(ticker, news, forcePrompt = true)
-            }
-        }
-    }
-
-    private suspend fun showLocalModelPrompt(
-        ticker: String,
-        news: List<StockNewsItem>,
-        forcePrompt: Boolean
-    ) {
-        val offlineEnabled = resolveOfflineTranslationEnabled()
-        if (!offlineEnabled) {
-            Log.w(TAG, "Offline translation disabled; skipping local model prompt.")
-            if (!forcePrompt) return
-            _uiState.update {
-                it.copy(
-                    translationMessage = "Enable offline translation in Settings to download the 1B model.",
-                    showTranslationPrompt = false,
-                    translationPromptTitle = null,
-                    translationPromptMessage = null,
-                    translationPromptType = null,
-                    translationDownloadProgress = null,
-                    translationDownloadInProgress = false,
-                    showTranslationRetry = false
-                )
-            }
-            return
-        }
-        if (localModelDownloadJob?.isActive == true) {
-            Log.d(TAG, "Local model download already in progress.")
-            return
-        }
-        if (translationService.isLocalModelUsable()) {
-            Log.d(TAG, "Local model already available; translating for $ticker.")
-            translateNewsSerially(ticker, news, translationService::translateWithLocalModel, "local_model")
-            return
-        }
-        if (!forcePrompt && !shouldPromptForTicker(ticker)) return
-        if (forcePrompt) {
-            promptedTranslationTickers.add(ticker)
-        }
-        pendingTranslation = PendingTranslation(
-            ticker = ticker,
-            news = news,
-            promptType = TranslationPromptType.LOCAL_MODEL
-        )
-        Log.d(TAG, "Showing local model download prompt for $ticker.")
-        val expectedBytes = translationService.getLocalModelExpectedBytes()
-        val sizeMb = (expectedBytes / (1024 * 1024)).coerceAtLeast(0)
-        val sizeLabel = if (expectedBytes > 0) "~${sizeMb}MB" else "unknown size"
-        _uiState.update {
-            it.copy(
-                showTranslationPrompt = true,
-                translationPromptTitle = "Download 1B offline translation and scoring model",
-                translationPromptMessage = "Download the 1B offline model to translate headlines and score stock buys/sells? " +
-                    "Wi-Fi required; uses $sizeLabel.",
-                translationPromptType = TranslationPromptType.LOCAL_MODEL,
-                translationDownloadProgress = null,
-                translationDownloadInProgress = false,
-                translationMessage = null,
-                translationToastMessage = null,
-                showTranslationRetry = false
-            )
-        }
-    }
-
-    private fun beginLocalModelDownload(pending: PendingTranslation) {
-        if (localModelDownloadJob?.isActive == true) {
-            Log.d(TAG, "Local model download already in progress.")
-            return
-        }
-        localModelDownloadJob = viewModelScope.launch {
-            if (translationService.isLocalModelUsable()) {
-                Log.d(TAG, "Local model already available; translating for ${pending.ticker}.")
-                _uiState.update {
-                    it.copy(
-                        showTranslationPrompt = false,
-                        translationPromptTitle = null,
-                        translationPromptMessage = null,
-                        translationPromptType = null,
-                        translationDownloadProgress = null,
-                        translationDownloadInProgress = false
-                    )
-                }
-                translateNewsSerially(
-                    pending.ticker,
-                    pending.news,
-                    translationService::translateWithLocalModel,
-                    "local_model"
-                )
-                return@launch
-            }
-            if (!translationService.isOnWifi()) {
-                Log.w(TAG, "Wifi required for local model download.")
-                _uiState.update {
-                    it.copy(
-                        translationMessage = "Wi-Fi required to download the 1B offline model.",
-                        showTranslationPrompt = false,
-                        translationPromptTitle = null,
-                        translationPromptMessage = null,
-                        translationPromptType = null,
-                        translationDownloadProgress = null,
-                        translationDownloadInProgress = false,
-                        showTranslationRetry = true
-                    )
-                }
-                return@launch
-            }
-            val requiredBytes = translationService.getLocalModelRequiredBytes()
-            if (!translationService.hasEnoughStorage(requiredBytes)) {
-                Log.w(TAG, "Not enough storage to download local model.")
-                _uiState.update {
-                    it.copy(
-                        translationMessage = "Not enough storage for the 1B offline model.",
-                        showTranslationPrompt = false,
-                        translationPromptTitle = null,
-                        translationPromptMessage = null,
-                        translationPromptType = null,
-                        translationDownloadProgress = null,
-                        translationDownloadInProgress = false,
-                        showTranslationRetry = true
-                    )
-                }
-                return@launch
-            }
-            _uiState.update {
-                it.copy(
-                    showTranslationPrompt = true,
-                    translationPromptTitle = "Download 1B offline translation and scoring model",
-                    translationPromptMessage = "Downloading the 1B offline model for translation and scoring stocks.",
-                    translationPromptType = TranslationPromptType.LOCAL_MODEL,
-                    translationDownloadProgress = 0,
-                    translationDownloadInProgress = true,
-                    translationMessage = null,
-                    translationToastMessage = null,
-                    showTranslationRetry = false
-                )
-            }
-            val success = translationService.downloadLocalModel { progress ->
-                _uiState.update { state ->
-                    state.copy(
-                        translationDownloadProgress = progress,
-                        translationDownloadInProgress = true
-                    )
-                }
-            }
-            if (!success) {
-                Log.w(TAG, "Offline model download failed.")
-                val modelPath = translationService.getLocalModelFilePath()
-                _uiState.update {
-                    it.copy(
-                        translationMessage = "Offline model download failed. " +
-                            "Sideload to $modelPath and retry.",
-                        translationDownloadProgress = null,
-                        translationDownloadInProgress = false,
-                        showTranslationPrompt = false,
-                        translationPromptTitle = null,
-                        translationPromptMessage = null,
-                        translationPromptType = null,
-                        showTranslationRetry = true
-                    )
-                }
-                return@launch
-            }
-            _uiState.update {
-                it.copy(
-                    translationDownloadProgress = null,
-                    translationDownloadInProgress = false,
-                    showTranslationPrompt = false,
-                    translationPromptTitle = null,
-                    translationPromptMessage = null,
-                    translationPromptType = null,
-                    translationMessage = null,
-                    translationToastMessage = null,
-                    showTranslationRetry = false
-                )
-            }
-            pendingTranslation = null
-            translateNewsIfNeeded(pending.ticker, pending.news, allowPrompt = false)
-        }
-    }
-
-    private fun shouldPromptForTicker(ticker: String): Boolean {
-        if (promptedTranslationTickers.contains(ticker)) {
-            Log.d(TAG, "Translation prompt already shown for $ticker.")
-            return false
-        }
-        promptedTranslationTickers.add(ticker)
-        return true
-    }
-
-    private suspend fun translateNewsIfNeeded(
-        ticker: String,
-        news: List<StockNewsItem>,
-        allowPrompt: Boolean = true
-    ) {
-        if (news.none { shouldTranslate(it) }) return
-        val offlineEnabled = resolveOfflineTranslationEnabled()
-        val localAvailable = translationService.isLocalModelAvailable()
-        val localUsable = offlineEnabled && translationService.isLocalModelUsable()
-        val localIncompatible = translationService.isLocalModelIncompatible() || (localAvailable && !localUsable)
-        _uiState.update {
-            it.copy(
-                offlineTranslationEnabled = offlineEnabled,
-                localModelAvailable = localAvailable,
-                localModelIncompatible = localIncompatible
-            )
-        }
-        Log.d(
-            TAG,
-            "Translation availability for $ticker. " +
-                "localAvailable=$localAvailable, offlineEnabled=$offlineEnabled, localIncompatible=$localIncompatible"
-        )
-        if (localUsable) {
-            translateNewsSerially(ticker, news, translationService::translateWithLocalModel, "local_model")
-            return
-        }
-        if (localIncompatible) {
-            Log.e(TAG, "Local models incompatible; offline translation unavailable.")
-            val detailMessage = translationService.getLocalModelIncompatibilityMessage()
-                ?: "Offline model incompatible with this app version."
-            postTranslationWarning(
-                ticker,
-                "$detailMessage Offline translation unavailable.",
-                showRetry = true,
-                markIncompatible = true
-            )
-            return
-        }
-        if (!offlineEnabled) {
-            Log.w(TAG, "Offline translation disabled; cannot offer local model.")
-            if (allowPrompt) {
-                _uiState.update {
-                    it.copy(
-                        translationMessage = "Offline translation disabled. " +
-                            "Enable offline translation in Settings to download the 1B model.",
-                        translationToastMessage = null,
-                        showTranslationPrompt = false,
-                        translationPromptTitle = null,
-                        translationPromptMessage = null,
-                        translationPromptType = null,
-                        translationDownloadProgress = null,
-                        translationDownloadInProgress = false,
-                        showTranslationRetry = false
-                    )
-                }
-            }
-            return
-        }
-        if (!allowPrompt) return
-        showLocalModelPrompt(ticker, news, forcePrompt = false)
-    }
-
-    private fun postTranslationWarning(
-        ticker: String,
-        message: String,
-        showRetry: Boolean = false,
-        markIncompatible: Boolean = false
-    ) {
-        if (_uiState.value.ticker != ticker) return
-        _uiState.update {
-            it.copy(
-                translationMessage = message,
-                translationToastMessage = message,
-                showTranslationRetry = showRetry,
-                localModelIncompatible = it.localModelIncompatible || markIncompatible
-            )
-        }
-    }
-
-    private fun consumeTranslationWarning(ticker: String) {
-        val warning = translationService.consumeWarningMessage() ?: return
-        if (_uiState.value.ticker != ticker) return
-        _uiState.update {
-            it.copy(
-                translationMessage = warning,
-                translationToastMessage = warning
-            )
-        }
-    }
-
-    private suspend fun resolveOfflineTranslationEnabled(): Boolean {
-        val settings = settingsRepository.settingsFlow.first()
-        if (settings.offlineTranslationEnabled) return true
-        return try {
-            settingsRepository.setOfflineTranslationEnabled(true)
-            Log.i(TAG, "Forced offline translation enabled by default.")
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to force-enable offline translation", e)
-            false
-        }
-    }
-
-    private suspend fun translateNewsSerially(
-        ticker: String,
-        news: List<StockNewsItem>,
-        translator: suspend (String) -> String?,
-        providerLabel: String,
-        clearMessages: Boolean = true
-    ) {
-        val updated = news.toMutableList()
-        Log.d(TAG, "Translating news for $ticker using $providerLabel.")
-        if (_uiState.value.ticker == ticker && clearMessages) {
-            _uiState.update {
-                it.copy(
-                    translationMessage = null,
-                    translationToastMessage = null,
-                    showTranslationRetry = false
-                )
-            }
-        }
-        if (providerLabel == "local_model" && translationService.isLocalModelIncompatible()) {
-            Log.e(TAG, "Local models incompatible; stopping offline translation.")
-            if (_uiState.value.ticker == ticker) {
-                val detailMessage = translationService.getLocalModelIncompatibilityMessage()
-                    ?: "Offline model incompatible."
-                postTranslationWarning(
-                    ticker,
-                    "$detailMessage Offline translation unavailable.",
-                    markIncompatible = true
-                )
-            }
-            return
-        }
-        for (index in updated.indices) {
-            val item = updated[index]
-            if (!shouldTranslate(item)) continue
-            val input = buildTranslationInput(item)
-            if (input.isBlank()) continue
-            val translated = translateWithRetry(input, translator, providerLabel)
-            consumeTranslationWarning(ticker)
-            if (providerLabel == "local_model" && translated == null) {
-                val localUsable = translationService.isLocalModelUsable()
-                if (!localUsable) {
-                    Log.e(TAG, "Local model became unusable; stopping offline translation.")
-                    val detailMessage = translationService.getLocalModelIncompatibilityMessage()
-                        ?: "Offline model unavailable."
-                    postTranslationWarning(
-                        ticker,
-                        "$detailMessage Offline translation unavailable.",
-                        markIncompatible = true
-                    )
-                    return
-                }
-            }
-            if (providerLabel == "local_model" && translationService.isLocalModelIncompatible()) {
-                Log.e(TAG, "Local model became incompatible during translation; stopping offline translation.")
-                if (_uiState.value.ticker == ticker) {
-                    val detailMessage = translationService.getLocalModelIncompatibilityMessage()
-                        ?: "Offline model incompatible."
-                    postTranslationWarning(
-                        ticker,
-                        "$detailMessage Offline translation unavailable.",
-                        markIncompatible = true
-                    )
-                }
-                return
-            }
-            if (translated == null) continue
-            val updatedItem = item.copy(
-                translatedTitle = translated,
-                translatedPublishedAtText = null
-            )
-            updated[index] = updatedItem
-            if (_uiState.value.ticker == ticker) {
-                _uiState.update { it.copy(news = updated.toList()) }
-                stockRepository.updateOverviewNews(ticker, updated.toList())
-            }
-        }
-    }
-
-    private suspend fun translateWithRetry(
-        input: String,
-        translator: suspend (String) -> String?,
-        providerLabel: String
-    ): String? {
-        repeat(2) { attempt ->
-            val translated = translator(input) ?: return@repeat
-            if (isTranslationAcceptable(input, translated)) {
-                return translated.trim()
-            }
-            if (attempt == 0) {
-                Log.w(TAG, "Translation matched input via $providerLabel, retrying once.")
-            }
-        }
-        Log.w(TAG, "Translation failed or unchanged after retry via $providerLabel.")
-        return null
-    }
-
-    private fun shouldTranslate(item: StockNewsItem): Boolean {
-        return item.translatedTitle.isNullOrBlank() && item.title.isNotBlank()
-    }
-
-    private fun buildTranslationInput(item: StockNewsItem): String {
-        return item.title.trim()
-    }
-
-    private fun isTranslationAcceptable(input: String, translated: String): Boolean {
-        val cleaned = translated.trim()
-        return cleaned.isNotEmpty() && cleaned != input.trim()
     }
 
     private fun observeWatchlist() {
@@ -1171,11 +654,6 @@ class StockDetailViewModel @Inject constructor(
         return existing + newTag
     }
 
-    private data class PendingTranslation(
-        val ticker: String,
-        val news: List<StockNewsItem>,
-        val promptType: TranslationPromptType
-    )
 
     private data class AiSignalKey(
         val ticker: String,
@@ -1190,10 +668,6 @@ class StockDetailViewModel @Inject constructor(
         const val ARG_OPEN_ALERTS = "openAlerts"
         private const val TAG = "StockDetailViewModel"
     }
-}
-
-enum class TranslationPromptType {
-    LOCAL_MODEL
 }
 
 data class StockDetailUiState(
@@ -1220,18 +694,6 @@ data class StockDetailUiState(
     val week52High: Double? = null,
     val week52Low: Double? = null,
     val news: List<StockNewsItem> = emptyList(),
-    val translationMessage: String? = null,
-    val translationToastMessage: String? = null,
-    val showTranslationPrompt: Boolean = false,
-    val translationPromptTitle: String? = null,
-    val translationPromptMessage: String? = null,
-    val translationPromptType: TranslationPromptType? = null,
-    val translationDownloadProgress: Int? = null,
-    val translationDownloadInProgress: Boolean = false,
-    val showTranslationRetry: Boolean = false,
-    val offlineTranslationEnabled: Boolean = false,
-    val localModelAvailable: Boolean = false,
-    val localModelIncompatible: Boolean = false,
     val overviewError: String? = null,
     val aiGenerationState: AiGenerationState = AiGenerationState.IDLE,
     val band: RangeBand? = null,

@@ -10,15 +10,13 @@ import java.time.ZoneId
 class StockNewsJsonTest {
 
     @Test
-    fun `round trip preserves translated fields`() {
+    fun `round trip preserves every field`() {
         val item = StockNewsItem(
             title = "Tytul",
             publishedAtText = "16 sty, 15:54",
             publishedAt = Instant.parse("2025-01-16T14:54:00Z"),
             source = "Reuters",
-            url = "https://example.com",
-            translatedTitle = "Title. Jan 16, 15:54 * Reuters",
-            translatedPublishedAtText = null
+            url = "https://example.com"
         )
 
         val json = StockNewsJson.toJson(listOf(item))
@@ -26,9 +24,7 @@ class StockNewsJsonTest {
 
         assertEquals(1, parsed.size)
         val result = parsed.first()
-        assertEquals(item.translatedTitle, result.translatedTitle)
-        assertEquals(item.translatedPublishedAtText, result.translatedPublishedAtText)
-        assertEquals(item.publishedAt, result.publishedAt)
+        assertEquals(item, result)
     }
 
     @Test

@@ -553,23 +553,6 @@ class StockRepositoryTest {
         assertTrue(result is Result.Success || result is Result.Error)
     }
 
-    // ============== updateOverviewNews ==============
-
-    @Test
-    fun `updateOverviewNews does nothing when no cached overview`() = runTest {
-        coEvery { overviewCacheRepository.getCache(symbol) } returns null
-        repo.updateOverviewNews(symbol, emptyList())
-        coVerify(exactly = 0) { overviewCacheRepository.upsert(any()) }
-    }
-
-    @Test
-    fun `updateOverviewNews updates newsJson in cached overview`() = runTest {
-        coEvery { overviewCacheRepository.getCache(symbol) } returns overviewCache()
-        val newsItem = com.example.stocksignal.domain.model.StockNewsItem("Title", "June 1, 2024")
-        repo.updateOverviewNews(symbol, listOf(newsItem))
-        coVerify { overviewCacheRepository.upsert(any()) }
-    }
-
     // ============== refreshIntradayHistory ==============
 
     @Test

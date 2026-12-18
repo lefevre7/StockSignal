@@ -21,8 +21,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -62,11 +60,9 @@ class SettingsRepositoryTest {
         assertEquals(60, settings.signalSensitivity.minScoreForNotify)
         assertEquals(ChartRange.SIX_MONTH, settings.selectedChartRange)
         assertEquals(false, settings.immediatePostsEnabled)
-        assertEquals(true, settings.offlineTranslationEnabled)
-        assertEquals(true, settings.aiThinkingEnabled)
+        assertEquals(false, settings.aiThinkingEnabled)
         assertEquals(false, settings.onboardingCompleted)
         assertEquals(HoldingPeriod.MONTHS, settings.holdingPeriod)
-        assertFalse(repository.isOfflineTranslationPreferenceSet())
         assertEquals(null, repository.getLastRobotsTxtCheckDate())
     }
 
@@ -96,8 +92,7 @@ class SettingsRepositoryTest {
         repository.setSignalSensitivity(sensitivity)
         repository.setSelectedChartRange(ChartRange.ONE_MONTH)
         repository.setImmediatePostsEnabled(true)
-        repository.setOfflineTranslationEnabled(false)
-        repository.setAiThinkingEnabled(false)
+        repository.setAiThinkingEnabled(true)
         repository.setOnboardingCompleted(true)
         repository.setHoldingPeriod(HoldingPeriod.YEARS)
         repository.setLastRobotsTxtCheckDate(robotsDate)
@@ -114,11 +109,9 @@ class SettingsRepositoryTest {
         // setHoldingPeriod is the last chart-range writer and intentionally normalizes the range.
         assertEquals(ChartRange.FIVE_YEAR, settings.selectedChartRange)
         assertEquals(true, settings.immediatePostsEnabled)
-        assertEquals(false, settings.offlineTranslationEnabled)
-        assertEquals(false, settings.aiThinkingEnabled)
+        assertEquals(true, settings.aiThinkingEnabled)
         assertEquals(true, settings.onboardingCompleted)
         assertEquals(HoldingPeriod.YEARS, settings.holdingPeriod)
-        assertTrue(repository.isOfflineTranslationPreferenceSet())
         assertEquals(robotsDate, repository.getLastRobotsTxtCheckDate())
     }
 

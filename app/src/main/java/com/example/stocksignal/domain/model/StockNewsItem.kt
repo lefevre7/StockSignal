@@ -7,7 +7,5 @@ data class StockNewsItem(
     val publishedAtText: String,
     val publishedAt: Instant? = null,
     val source: String? = null,
-    val url: String? = null,
-    val translatedTitle: String? = null,
-    val translatedPublishedAtText: String? = null
+    val url: String? = null
 )

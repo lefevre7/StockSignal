@@ -31,7 +31,6 @@ import com.example.stocksignal.domain.signal.RangeBandCalculator
 import com.example.stocksignal.domain.signal.UnusualMove
 import com.example.stocksignal.ui.model.AiGenerationState
 import com.example.stocksignal.ui.stockdetail.StockDetailUiState
-import com.example.stocksignal.ui.stockdetail.TranslationPromptType
 import com.example.stocksignal.ui.watchlist.WatchlistCardState
 import java.time.DayOfWeek
 import java.time.Instant
@@ -288,15 +287,13 @@ internal fun sampleAppSettings(
         ),
         selectedChartRange = ChartRange.SIX_MONTH,
         immediatePostsEnabled = false,
-        offlineTranslationEnabled = true,
         onboardingCompleted = true,
         holdingPeriod = holdingPeriod
     )
 }
 
 internal fun sampleStockDetailUiState(
-    openAlerts: Boolean = false,
-    showTranslationPrompt: Boolean = false
+    openAlerts: Boolean = false
 ): StockDetailUiState {
     return StockDetailUiState(
         ticker = "AAPL",
@@ -339,8 +336,7 @@ internal fun sampleStockDetailUiState(
                 title = "Apple launches a new device line",
                 publishedAtText = "Mar 31, 2026",
                 publishedAt = Instant.parse("2026-03-31T14:00:00Z"),
-                source = "Example Wire",
-                translatedTitle = "Apple launches a new device line"
+                source = "Example Wire"
             )
         ),
         overviewError = null,
@@ -359,16 +355,6 @@ internal fun sampleStockDetailUiState(
             )
         ),
         openAlerts = openAlerts,
-        translationMessage = "Offline translations are ready.",
-        showTranslationRetry = true,
-        showTranslationPrompt = showTranslationPrompt,
-        translationPromptTitle = "Download translation and scoring model",
-        translationPromptMessage = "Download the 1B offline model to translate headlines?",
-        translationPromptType = TranslationPromptType.LOCAL_MODEL,
-        translationDownloadProgress = 55,
-        translationDownloadInProgress = showTranslationPrompt,
-        offlineTranslationEnabled = true,
-        localModelAvailable = true,
         aiGenerationState = AiGenerationState.QUEUED
     )
 }

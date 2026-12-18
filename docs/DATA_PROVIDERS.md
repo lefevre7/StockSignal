@@ -1,7 +1,7 @@
 # Data providers, paper trading and on-device AI (plan, decided 2026-12-16)
 
 Status: **plan**. The owner's answers to the provider questions (2026-12-15/16) are recorded here; nothing below
-is built yet except `tools/provider_key_test.py`. `docs/CURRENT_DESIGN.md` and the README describe the app as it is
+is built yet except `tools/provider_key_test.py` and the Gemma 4 E2B swap (§10, built 2026-12-16). `docs/CURRENT_DESIGN.md` and the README describe the app as it is
 today (Stooq) and change phase by phase as the code lands. Evidence for the prediction side is in
 `docs/SIGNAL_EVIDENCE.md`. Facts were checked on the dates given; provider terms and free plans change.
 
@@ -27,7 +27,7 @@ Both live providers run side by side (answer 26); Stooq stays off unless the use
 | Search | Alpaca's asset list, fuzzy search on name and ticker | Finnhub live results merged in | Refreshed weekly; no search before keys are entered (68, 88B) |
 | Company numbers | Finnhub profile + ratios | — | Today's five plus price-to-book, price-to-sales, return on equity, gross and net margins, each with an info pop-up (13A) |
 | News | Finnhub company news (1 year) | Alpaca news (since 2026-04-29) | Merged, duplicates removed (10A); English only, so headline translation is removed (50B, 77A) |
-| Earnings | Finnhub earnings calendar and surprises | — | Facts on the Overview tab; "Earnings in N days" chip on watchlist cards (34A, 48A) |
+| Earnings | Finnhub earnings calendar and surprises | — | Facts on the Overview tab; "Earnings in N days" chip on watchlist cards (34A, 48A); the likely-range band 2.83 times wider for an earnings day: the next-day band and the unusual-move chip on earnings days (102A, lab T4: 43.8% → 79.5% inside the 80% band), and the 1-week and 1-month bands when they contain an earnings day (lab §14 on 2019–26: 1 week 60.6% → 77.9%, 1 month 75.4% → 81.1%; the owner chose the 1-month band too on 2026-12-17; the 3-month band, 83.4%, is left as is); the band's sizes inside the score stay as today. **Score (105A, lab §15 passed):** for 60 trading days after a top-10% earnings (SUE) or revenue surprise, score = ½ × badge + 30 (both surprises: + 50); needs each stock's quarterly EPS and revenue history (Finnhub financials as reported) for the surprise and the release date and time (earnings calendar), and fixed top-10% cutoffs from the lab, since the app can't rank every company's releases |
 | Analyst ratings | Finnhub monthly rating counts | — | Shown as a trend, facts only (37A) |
 | Insider trades | Finnhub insider trades and monthly score | — | Facts only (41A) |
 | Movers | Alpaca movers and most-active lists | 1-month and 1-year movers from the imported Stooq file | Market Movers becomes a US list (today it shows Warsaw stocks) |
@@ -123,36 +123,62 @@ only in the User-Agent of SEC requests (answer 97A); without one, the app makes 
   and fill-or-kill (Alpaca's Trading API spec, read 2026-12-16).
 - **Confirming (61A):** a confirm sheet for every manual order, saying "PAPER — no real money" on paper and "REAL
   money" on a live account.
-- **Autopilot (62C, 78B, 92A, 79, 80B, 93C):** for the whole watchlist; starts in cash, buys on Buy and sells on Sell
-  of **Gemma's AI Score** (which reads the headlines, so it includes news sentiment); equal shares by default
+- **Autopilot (62C, 78B, 92A → 108B, 79, 80B, 93C):** for the whole watchlist; starts in cash, **buys on the Buy of
+  Gemma's AI Score** (which reads the headlines, so it includes news sentiment) and **sells only on the badge's Sell**
+  (the one that needs 3 of the 7 rules to agree), the owner's answer 108B of 2026-12-18 after the lab's §16 found the AI's
+  Sells did not help (its 33 Sells were followed by better-than-average returns, +5.64% over 63 days [−8.32, +19.31])
+  while the badge's 3-of-7 Sell was level with holding on 598 fresh stocks; equal shares by default
   (account value ÷ watchlist size) or a fixed dollar amount the user picks; trades at every notification window with
   market orders; windows may run longer than 10 minutes so every stock gets scored (Gemma 4 E2B: about 50 seconds a
   stock with thinking on, 20 with it off, on the owner's phone; estimates from measured speeds).
 - **Real money (63B, 81B):** room for a live switch later; the autopilot on a live account needs its own switch and a
   "REAL money" warning.
 - **Fills (64A):** a notification when an order fills.
-- **Evidence:** the lab never tested Gemma's AI Score. Following the rule badge the same way (start in cash, buy on
-  Buy, sell on Sell, one day late) trailed holding by 1.75% a year on US stocks (forecast lab scorecard, 2026-12-15).
+- **Evidence:** following the rule badge the same way (start in cash, buy on Buy, sell on Sell, one day late) trailed
+  holding by 1.75% a year on US stocks (forecast lab scorecard, 2026-12-15); with the earnings-surprise part (§15) by
+  0.99%. Gemma's AI Score from the lean prompt ranked the next three months better than the badge (§16: +0.095
+  [+0.043, +0.152]); its Buys beat the average stock by +0.42% per 63 days [−1.59, +2.40].
+- **TODO (owner, 2026-12-18): in about 6 to 12 months (mid to late 2027),** update the on-device AI model and re-run
+  the lab's §16 test (`scripts/predict16.py`) to see whether its Sells now help; if they do, let the autopilot sell on
+  them too. A frontier model (Claude Opus 5.5) tested the same way did no better and its Sells didn't help either (lab
+  §17, 2026-12-18); it recognized most hidden companies, so a clean test needs data from after its training.
+- **TODO, after P2 (answer 109A):** a forward test: each trading day Gemma and a frontier model score a fixed list of
+  about 100–200 stocks with news; scores are saved and checked once their 3 months pass (lab §16–§17 measures).
 - **Testing:** the order code is tested against a fake server; Claude never places paper or real orders.
 
-## 10. On-device AI: Gemma 4 E2B (answers 45, 74A, 77A, 83C, 84)
+## 10. On-device AI: Gemma 4 E2B (answers 45, 74A, 77A, 83C → 104C, 84, 98, 99) — built 2026-12-16
 
 - **Model:** `gemma-4-E2B-it.litertlm`, 2,588,147,712 bytes, Apache-2.0, from Hugging Face
   `litert-community/gemma-4-E2B-it-litert-lm` pinned at `b3ca0d2f`, SHA-256 `181938105e0eefd105961417e8da75903eacda102c4fce9ce90f50b97139a63c`
   (the same pin as ListenAndLearn). Replaces Gemma 3 1B (584 MB). GitHub can't host it: Git LFS rejects files over
   2 GB on Free and Pro plans.
-- **Runtime:** LiteRT-LM 0.9.0-alpha01 → 0.20.1 (Gemma 4 needs ≥ 0.18.1); the model-loading code changes.
+- **Runtime:** LiteRT-LM 0.9.0-alpha01 → 0.16.1, the newest release built with Kotlin 2.2 (0.17 and later need
+  Kotlin 2.4 metadata, a bigger toolchain upgrade); 0.16.1 ran Gemma 4 E2B on the Mac. GPU when the phone has
+  OpenCL, CPU otherwise or after a GPU start crashed. Not yet run on a phone or the emulator (74A, below).
 - **Speed (owner's Galaxy S21 FE, GPU, gemma-lab test 2026-12-14):** 409.8 tokens a second reading, 19.5 writing,
   1,860 MB peak.
-- **Limits:** 4,096 tokens for prompt plus answer (LiteRT-LM `maxNumTokens` is the sum of both); measure the prompt,
-  speed and memory on the `4GB_Ram` emulator started with 4 GB.
-- **Thinking:** a setting, on by default.
+- **Limits:** 4,096 tokens for prompt plus answer (LiteRT-LM `maxNumTokens` is the sum of both). Measured 2026-12-16
+  on a 4 GB emulator copy (CPU): today's prompt is 4,270 characters (room: 6,336 with thinking off, 4,492 with it on);
+  one AI score 12.9 s without thinking, 77.5 s with it (one cut-off answer and a retry); the app peaked at 3,016 MB
+  and Android closed 47 background processes to make room (details in AGENTS.md).
+- **Thinking:** a setting ("Think before scoring"), off by default since 2026-12-17 (104C; 83C had it on). Thinking
+  counts toward the answer, so the answer
+  gets 1,536 tokens with thinking and 512 without; the prompt is cut to fit the rest of the 4,096.
 - **Prompt (45A):** all or most of what the app knows about the stock: prices, indicators, the rule score, company
-  numbers, earnings, analyst trend, insider trades and headlines.
+  numbers, earnings, analyst trend, insider trades and headlines. Comes with the Finnhub data (P2); until then the
+  prompt holds what the Stooq app has. The lab's prompt bench (103, 2026-12-17) found today's prompt makes Gemma copy
+  the rule score and confidence (60 of 60 stock-days); a version without them that spells out what the numbers mean
+  and sends 10 bars and 5 headlines ("lean", 1,421 tokens instead of 1,945) stopped the copying and kept 50 of 60 in
+  Hold. The app uses it since 2026-12-17 (106A). The lab's §16 (107A) found its AI score ranks the next three months
+  better than the badge (+0.095 [+0.043, +0.152]) but not clearly above zero on its own (+0.034 [−0.003, +0.079]).
 - **Phones that can't run it (84):** "AI score unavailable on this phone" for now; a cloud option comes later (owner
   reminder in AGENTS.md).
-- **Translation (50B, 77A):** headline translation, its prompts, the translated-title fields and the "Offline
-  translation model" switch are removed; the model download and runtime stay for the AI score, renamed "AI model".
+- **Translation (50B, 77A):** done: headline translation, its prompts, the translated-title fields and the "Offline
+  translation model" switch are removed; the model download and runtime stay for the AI score, renamed "AI model"
+  (`LocalModelService`).
+- **Download checks and "Runs on" (answers 98 A and B, 99A; built 2026-12-16):** free space is checked before the
+  download (too little stops it), and off Wi-Fi the app asks first ("Download anyway"); Settings shows "Runs on: GPU"
+  or "Runs on: CPU (slower)". The old Gemma 3 1B asset-pack folder stays in the repo (100B).
 
 ## 11. Screens and wording
 

@@ -4,7 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.util.Log
 import com.example.stocksignal.data.settings.HoldingPeriod
-import com.example.stocksignal.data.translation.NewsTranslationService
+import com.example.stocksignal.data.translation.LocalModelService
 import com.example.stocksignal.domain.model.AiScoreReason
 import com.example.stocksignal.domain.model.ChartRange
 import com.example.stocksignal.domain.model.PriceCandle
@@ -21,6 +21,7 @@ import io.mockk.slot
 import java.time.LocalDateTime
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -62,11 +63,11 @@ class AiSignalScorerTest {
 
     @Test
     fun `score builds prompt with required sections`() = runTest {
-        val translationService = mockk<NewsTranslationService>()
-        val scorer = AiSignalScorer(translationService, createMockContext())
+        val localModelService = mockk<LocalModelService>()
+        val scorer = AiSignalScorer(localModelService, createMockContext())
         val promptSlot = slot<String>()
         coEvery {
-            translationService.generateLocalResponse(capture(promptSlot), any(), any(), any(), any(), any())
+            localModelService.generateLocalResponse(capture(promptSlot), any(), any(), any(), any(), any())
         } returns validJson()
 
         val result = scorer.score(
@@ -86,18 +87,52 @@ class AiSignalScorerTest {
         assertTrue(prompt.contains("RSI("))
         assertTrue(prompt.contains("Overview metrics:"))
         assertTrue(prompt.contains("Distance to 52w high/low"))
-        assertTrue(prompt.contains("News (translated to English when available):"))
-        assertTrue(prompt.contains("Jan 1, 2024 — Translated headline"))
+        assertTrue(prompt.contains("News headlines:"))
+        assertTrue(prompt.contains("Jan 1, 2024 — Original headline"))
+    }
+
+    @Test
+    fun `prompt leaves out the rule score, says what the numbers mean and sends 10 bars and 5 headlines`() = runTest {
+        val localModelService = mockk<LocalModelService>()
+        val scorer = AiSignalScorer(localModelService, createMockContext())
+        val promptSlot = slot<String>()
+        coEvery {
+            localModelService.generateLocalResponse(capture(promptSlot), any(), any(), any(), any(), any())
+        } returns validJson()
+        val news = List(8) { i -> StockNewsItem(title = "Headline $i", publishedAtText = "Jan ${i + 1}, 2024") }
+
+        scorer.score(
+            ticker = "AI_LEAN_PROMPT",
+            candles = sampleCandles(LocalDateTime.of(2024, 1, 1, 9, 30), 30),
+            range = ChartRange.ONE_DAY,
+            holdingPeriod = HoldingPeriod.DAYS,
+            ruleSignal = sampleRuleSignal(LocalDateTime.of(2024, 1, 1, 10, 0)),
+            overview = sampleOverview().copy(news = news)
+        )
+
+        val prompt = promptSlot.captured
+        // The rule score (15) and confidence (62) are not handed over; the rules' own readings still are.
+        assertFalse(prompt.contains("- Score: "))
+        assertFalse(prompt.contains("- Confidence: "))
+        assertTrue(prompt.contains("- Metric scores: rsi=20, macd=-5"))
+        assertTrue(prompt.contains("{\"reasons\": [{\"title\": String, \"detail\": String}], \"summary\": String, \"score\": Int, \"confidence\": Int}"))
+        assertTrue(prompt.contains("What the numbers mean:"))
+        assertFalse(prompt.contains("Signal thresholds:"))
+        assertEquals(5, prompt.lines().count { it.startsWith("- Jan ") && it.contains("Headline") })
+        assertTrue(prompt.contains("Headline 4"))
+        assertFalse(prompt.contains("Headline 5"))
+        val bars = prompt.substringAfter("Recent candles (most recent last):\n").lines().filter { it.startsWith("- ") }
+        assertEquals(10, bars.size)
     }
 
     @Test
     fun `thinking gets the larger answer budget`() = runTest {
-        val translationService = mockk<NewsTranslationService>()
-        val scorer = AiSignalScorer(translationService, createMockContext())
+        val localModelService = mockk<LocalModelService>()
+        val scorer = AiSignalScorer(localModelService, createMockContext())
         val thinking = mutableListOf<Boolean>()
         val budgets = mutableListOf<Int?>()
         coEvery {
-            translationService.generateLocalResponse(any(), any(), any(), any(), capture(thinking), captureNullable(budgets))
+            localModelService.generateLocalResponse(any(), any(), any(), any(), capture(thinking), captureNullable(budgets))
         } returns validJson()
 
         scorer.score(
@@ -124,10 +159,10 @@ class AiSignalScorerTest {
 
     @Test
     fun `score retries on invalid json then succeeds`() = runTest {
-        val translationService = mockk<NewsTranslationService>()
-        val scorer = AiSignalScorer(translationService, createMockContext())
+        val localModelService = mockk<LocalModelService>()
+        val scorer = AiSignalScorer(localModelService, createMockContext())
         coEvery {
-            translationService.generateLocalResponse(any(), any(), any(), any(), any(), any())
+            localModelService.generateLocalResponse(any(), any(), any(), any(), any(), any())
         } returnsMany listOf("not json", validJson())
 
         val result = scorer.score(
@@ -140,15 +175,15 @@ class AiSignalScorerTest {
         )
 
         assertNotNull(result)
-        coVerify(exactly = 2) { translationService.generateLocalResponse(any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 2) { localModelService.generateLocalResponse(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
     fun `score returns null after repeated invalid json`() = runTest {
-        val translationService = mockk<NewsTranslationService>()
-        val scorer = AiSignalScorer(translationService, createMockContext())
+        val localModelService = mockk<LocalModelService>()
+        val scorer = AiSignalScorer(localModelService, createMockContext())
         coEvery {
-            translationService.generateLocalResponse(any(), any(), any(), any(), any(), any())
+            localModelService.generateLocalResponse(any(), any(), any(), any(), any(), any())
         } returnsMany listOf("bad", "still bad")
 
         val result = scorer.score(
@@ -161,14 +196,14 @@ class AiSignalScorerTest {
         )
 
         assertNull(result)
-        coVerify(exactly = 2) { translationService.generateLocalResponse(any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 2) { localModelService.generateLocalResponse(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
     fun `score caches results for identical inputs`() = runTest {
-        val translationService = mockk<NewsTranslationService>()
-        val scorer = AiSignalScorer(translationService, createMockContext())
-        coEvery { translationService.generateLocalResponse(any(), any(), any(), any(), any(), any()) } returns validJson()
+        val localModelService = mockk<LocalModelService>()
+        val scorer = AiSignalScorer(localModelService, createMockContext())
+        coEvery { localModelService.generateLocalResponse(any(), any(), any(), any(), any(), any()) } returns validJson()
 
         val candles = sampleCandles(LocalDateTime.of(2024, 1, 4, 9, 30), 30)
         val ruleSignal = sampleRuleSignal(LocalDateTime.of(2024, 1, 4, 10, 0))
@@ -192,15 +227,15 @@ class AiSignalScorerTest {
 
         assertNotNull(first)
         assertNotNull(second)
-        coVerify(exactly = 1) { translationService.generateLocalResponse(any(), any(), any(), any(), any(), any()) }
+        coVerify(exactly = 1) { localModelService.generateLocalResponse(any(), any(), any(), any(), any(), any()) }
     }
 
     @Test
     fun `score parses fenced json output`() = runTest {
-        val translationService = mockk<NewsTranslationService>()
-        val scorer = AiSignalScorer(translationService, createMockContext())
+        val localModelService = mockk<LocalModelService>()
+        val scorer = AiSignalScorer(localModelService, createMockContext())
         val raw = "Here you go:\\n```json\\n${validJson()}\\n```"
-        coEvery { translationService.generateLocalResponse(any(), any(), any(), any(), any(), any()) } returns raw
+        coEvery { localModelService.generateLocalResponse(any(), any(), any(), any(), any(), any()) } returns raw
 
         val result = scorer.score(
             ticker = "AI_FENCE_TEST",
@@ -263,10 +298,8 @@ class AiSignalScorerTest {
             week52Low = 90.0,
             news = listOf(
                 StockNewsItem(
-                    title = "Oryginalny nagłówek",
-                    publishedAtText = "Jan 1, 2024",
-                    translatedTitle = "Translated headline",
-                    translatedPublishedAtText = "Jan 1, 2024"
+                    title = "Original headline",
+                    publishedAtText = "Jan 1, 2024"
                 )
             )
         )

@@ -14,12 +14,14 @@ import com.example.stocksignal.data.settings.SettingsRepository
 import com.example.stocksignal.data.settings.SignalSensitivity
 import com.example.stocksignal.data.settings.SnoozeDurationOption
 import com.example.stocksignal.data.stooq.network.StooqRequestBlocker
-import com.example.stocksignal.data.translation.NewsTranslationService
+import com.example.stocksignal.data.translation.LocalModelService
+import com.example.stocksignal.data.translation.LocalModelService.DownloadCheck
 import com.example.stocksignal.domain.model.ChartRange
 import com.example.stocksignal.notifications.NotificationDiagnosticsRepository
 import com.example.stocksignal.notifications.NotificationScheduler
 import com.example.stocksignal.notifications.NotificationTestSender
 import com.example.stocksignal.notifications.PremarketWindowUtils
+import com.example.stocksignal.ui.components.AiModelText
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,7 +42,7 @@ class SettingsViewModel @Inject constructor(
     private val notificationScheduler: NotificationScheduler,
     private val diagnosticsRepository: NotificationDiagnosticsRepository,
     private val stooqRequestBlocker: StooqRequestBlocker,
-    private val translationService: NewsTranslationService
+    private val localModelService: LocalModelService
 ) : ViewModel() {
 
     private val _errorMessage = MutableStateFlow<String?>(null)
@@ -48,6 +50,8 @@ class SettingsViewModel @Inject constructor(
     private val _modelDownloadProgress = MutableStateFlow<Int?>(null)
     private val _isDownloadingModel = MutableStateFlow(false)
     private val _stooqBlockedMessage = MutableStateFlow<String?>(null)
+    private val _askMobileDataForModel = MutableStateFlow(false)
+    private val _modelRunsOn = MutableStateFlow<String?>(null)
 
     val uiState: StateFlow<SettingsUiState> = combine(
         settingsRepository.settingsFlow,
@@ -55,7 +59,9 @@ class SettingsViewModel @Inject constructor(
         _toastMessage,
         _modelDownloadProgress,
         _isDownloadingModel,
-        _stooqBlockedMessage
+        _stooqBlockedMessage,
+        _askMobileDataForModel,
+        _modelRunsOn
     ) { flows: Array<Any?> ->
         val settings = flows[0] as AppSettings
         val error = flows[1] as String?
@@ -70,15 +76,24 @@ class SettingsViewModel @Inject constructor(
             toastMessage = toast,
             modelDownloadProgress = downloadProgress,
             isDownloadingModel = isDownloading,
-            stooqBlockedMessage = stooqBlocked
+            stooqBlockedMessage = stooqBlocked,
+            askMobileDataForModel = flows[6] as Boolean,
+            modelRunsOn = flows[7] as String?
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SettingsUiState(settings = defaultSettings()))
 
     init {
         viewModelScope.launch {
-            forceEnableOfflineTranslation()
             refreshStooqBlockedMessage()
         }
+        viewModelScope.launch {
+            refreshModelRunsOn()
+        }
+    }
+
+    /** Settings' "Runs on" line (answer 99); file and preference reads, so off the main thread. */
+    private suspend fun refreshModelRunsOn() {
+        _modelRunsOn.value = withContext(Dispatchers.IO) { AiModelText.runsOn(localModelService.getBackendStatus()) }
     }
 
     fun clearError() {
@@ -265,13 +280,14 @@ class SettingsViewModel @Inject constructor(
     fun deleteAiModel() {
         viewModelScope.launch {
             val success = withContext(Dispatchers.IO) {
-                translationService.deleteLocalModel()
+                localModelService.deleteLocalModel()
             }
             if (!success) {
                 _errorMessage.value = "Failed to delete the AI model."
             } else {
                 Log.i(TAG, "AI model deleted.")
             }
+            refreshModelRunsOn()
         }
     }
 
@@ -284,29 +300,6 @@ class SettingsViewModel @Inject constructor(
                 Log.e(TAG, "Error setting AI thinking enabled to $enabled", e)
                 _errorMessage.value = "Failed to save the thinking setting: ${e.message}"
             }
-        }
-    }
-
-    fun setOfflineTranslationEnabled(enabled: Boolean) {
-        viewModelScope.launch {
-            try {
-                settingsRepository.setOfflineTranslationEnabled(enabled)
-                _errorMessage.value = null
-            } catch (e: Exception) {
-                Log.e(TAG, "Error setting offline translation enabled to $enabled", e)
-                _errorMessage.value = "Failed to save offline translation setting: ${e.message}"
-            }
-        }
-    }
-
-    private suspend fun forceEnableOfflineTranslation() {
-        val settings = settingsRepository.settingsFlow.first()
-        if (settings.offlineTranslationEnabled) return
-        try {
-            settingsRepository.setOfflineTranslationEnabled(true)
-            Log.i(TAG, "Forced offline translation enabled by default.")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to force-enable offline translation", e)
         }
     }
 
@@ -581,13 +574,12 @@ class SettingsViewModel @Inject constructor(
             selectedChartRange = ChartRange.SIX_MONTH,
             holdingPeriod = HoldingPeriod.MONTHS,
             immediatePostsEnabled = false,
-            offlineTranslationEnabled = true,
             onboardingCompleted = false
         )
     }
 
     fun getModelInfo(): Pair<String, String> {
-        val path = translationService.getLocalModelFilePath()
+        val path = localModelService.getLocalModelFilePath()
         val file = java.io.File(path)
         val exists = file.exists()
         val size = if (exists) {
@@ -596,21 +588,43 @@ class SettingsViewModel @Inject constructor(
         } else {
             "Not downloaded"
         }
-        return Pair(translationService.getLocalModelLabel(), size)
+        return Pair(localModelService.getLocalModelLabel(), size)
     }
 
     fun isModelDownloaded(): Boolean {
-        val path = translationService.getLocalModelFilePath()
+        val path = localModelService.getLocalModelFilePath()
         return java.io.File(path).exists()
     }
 
-    fun downloadModel() {
+    fun downloadModel() = startModelDownload(allowMobileData = false)
+
+    /** The user chose "Download anyway" off Wi-Fi (answer 98). */
+    fun downloadModelOnMobileData() {
+        _askMobileDataForModel.value = false
+        startModelDownload(allowMobileData = true)
+    }
+
+    fun cancelMobileDataDownload() {
+        _askMobileDataForModel.value = false
+    }
+
+    private fun startModelDownload(allowMobileData: Boolean) {
         viewModelScope.launch {
-            _isDownloadingModel.value = true
-            _modelDownloadProgress.value = 0
-            
             try {
-                val success = translationService.downloadLocalModel { progress ->
+                when (localModelService.checkBeforeDownload()) {
+                    DownloadCheck.NOT_ENOUGH_SPACE -> {
+                        _errorMessage.value = AiModelText.notEnoughSpace(localModelService.getLocalModelRequiredBytes())
+                        return@launch
+                    }
+                    DownloadCheck.NOT_ON_WIFI -> if (!allowMobileData) {
+                        _askMobileDataForModel.value = true
+                        return@launch
+                    }
+                    DownloadCheck.READY -> Unit
+                }
+                _isDownloadingModel.value = true
+                _modelDownloadProgress.value = 0
+                val success = localModelService.downloadLocalModel { progress ->
                     _modelDownloadProgress.value = progress
                 }
                 
@@ -642,5 +656,9 @@ data class SettingsUiState(
     val toastMessage: String? = null,
     val modelDownloadProgress: Int? = null,
     val isDownloadingModel: Boolean = false,
-    val stooqBlockedMessage: String? = null
+    val stooqBlockedMessage: String? = null,
+    /** Not on Wi-Fi: Settings asks before the AI model download uses mobile data. */
+    val askMobileDataForModel: Boolean = false,
+    /** "GPU", "CPU (slower)", with " (expected)" before the model's first start; null until read. */
+    val modelRunsOn: String? = null
 )

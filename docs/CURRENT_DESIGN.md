@@ -36,7 +36,7 @@ StockSignal is an Android app that:
 
 - Lets users **search stocks** (via Stooq.com) and add them to a **watchlist**.
 - Shows a rich **Stock Detail** view with interactive charts (1D–5Y time ranges).
-- Computes a five-level **signal** (Strong Buy → Strong Sell) with numeric score, confidence, and plain-language explanations using a **rule-based technical indicator engine + optional on-device AI enrichment** (Gemma3-1B-IT LLM).
+- Computes a five-level **signal** (Strong Buy → Strong Sell) with numeric score, confidence, and plain-language explanations using a **rule-based technical indicator engine + optional on-device AI enrichment** (Gemma 4 E2B on LiteRT-LM).
 - Sends **local notifications** for (A) signals related to the user's watchlist and (B) market movers (largest increasers/decreasers) even if not watched.
 - All computation and notification generation happens **locally** — no backend server.
 - Informational only — does not execute trades.
@@ -86,7 +86,7 @@ flowchart TD
         MR[MarketMoversRepository]
         SetR[SettingsRepository]
         AIS[AiSignalScorer]
-        NTS[NewsTranslationService]
+        LMS[LocalModelService]
         LLM[LiteRtLlmRuntime]
     end
 
@@ -136,7 +136,7 @@ flowchart TD
 | Charts | Vico (Compose) |
 | Networking | Retrofit + OkHttp + Jsoup |
 | Background | AlarmManager + Foreground Services |
-| AI | LiteRT (Gemma3-1B-IT, on-device) |
+| AI | LiteRT-LM 0.16.1 (Gemma 4 E2B, on-device) |
 | Concurrency | Kotlin Coroutines |
 
 ---
@@ -471,11 +471,11 @@ flowchart TD
     SKIP_CHECK -- false --> MEM{Available memory >= 500MB?}
 
     MEM -- Low --> LITE[Reduced prompt 5 candles no news]
-    MEM -- OK --> FULL[Full prompt 20 candles news fundamentals]
+    MEM -- OK --> FULL[Full prompt 10 candles 5 headlines fundamentals]
 
-    LITE & FULL --> PROMPT[Build prompt with indicators holding period overview candles schema]
+    LITE & FULL --> PROMPT[Build prompt: what the numbers mean, holding period, indicators, rule readings without the rule score, overview, candles; reasons before score]
 
-    PROMPT --> LLM[Gemma3-1B-IT LiteRT Runtime temp 0.0 topK 20 topP 0.9 timeout 5 min]
+    PROMPT --> LLM[Gemma 4 E2B LiteRT-LM temp 0.0 topK 20 topP 0.9 timeout 5 min; 4096 tokens in all, answer 512 or 1536 with thinking]
 
     LLM --> PARSE{Parse JSON response?}
     PARSE -- Success --> STORE[Store in AI cache]
@@ -493,23 +493,36 @@ flowchart TD
 alerts follow the rules; Gemma's score, when there is one, appears only in its own "AI Score / AI
 Confidence" row and the AI reasoning text.
 
-**AI Response Schema:**
+**AI Response Schema** (reasons first since 2026-12-17, so the score follows them; the reader accepts any order):
 ```json
 {
-  "score": -100 to 100,
-  "confidence": 0 to 100,
-  "summary": "Brief analysis...",
   "reasons": [
     {"title": "...", "detail": "..."}
-  ]
+  ],
+  "summary": "Brief analysis...",
+  "score": -100 to 100,
+  "confidence": 0 to 100
 }
 ```
 
-**Models Available:**
+**Model (since 2026-12-16):**
 | Model | File | Size | Backend |
 |-------|------|------|---------|
-| Gemma3-1B-IT int4 (primary) | `gemma3-1b-it-int4.litertlm` | ~584 MB | CPU/GPU |
-| Gemma3-270M q8 (legacy) | `gemma3-270m-it-q8.litertlm` | ~270 MB | CPU/GPU |
+| Gemma 4 E2B (Apache-2.0, Hugging Face `litert-community/gemma-4-E2B-it-litert-lm` pinned at commit `b3ca0d2f`) | `gemma-4-E2B-it.litertlm` | 2,588,147,712 bytes (~2.6 GB) | GPU when the phone has OpenCL, else CPU |
+
+`LocalModelSpec.GEMMA_4_E2B` holds the pinned URL, size and SHA-256. The limit is 4,096 tokens for prompt and
+answer together; the answer gets 512 tokens, or 1,536 when "Think before scoring" is on (default on), because the
+thinking counts toward the answer. `LocalModelService.maxInputChars` cuts the prompt to fit what is left:
+(4,096 − answer tokens − 64) × 1.8 characters. The old Gemma 3 1B (~584 MB) and 270M files are deleted after the
+new download. Headlines are no longer translated: the prompt and the News tab use them as published.
+
+Before downloading, onboarding and Settings check free space (too little stops the download and says how many GB it
+needs) and Wi-Fi (off Wi-Fi a "Not on Wi-Fi" question offers "Download anyway"). Settings → AI model shows where
+the model runs: "Runs on: GPU" or "Runs on: CPU (slower)", from its last start, or marked "(expected)" before the
+first one.
+
+Measured on a 4 GB emulator (CPU, 2026-12-16): a typical prompt is 4,270 characters; one AI score takes 12.9 s
+without thinking and 77.5 s with it; the app peaks at about 3.0 GB (PSS).
 
 ---
 
@@ -881,7 +894,7 @@ erDiagram
 | `signalSensitivity` | `SignalSensitivity` | minScore=60 | Threshold for notification-worthy signals |
 | `selectedChartRange` | `ChartRange` | varies by holdingPeriod | Default chart time range |
 | `immediatePostsEnabled` | `Boolean` | false | Immediate notification delivery (vs windowed) |
-| `offlineTranslationEnabled` | `Boolean` | false | Enable local LLM for AI scoring |
+| `aiThinkingEnabled` | `Boolean` | false | Gemma thinks before scoring (Settings → AI model → "Think before scoring"); off by default since 2026-12-17 (104C) |
 | `onboardingCompleted` | `Boolean` | false | Whether user completed onboarding |
 | `holdingPeriod` | `HoldingPeriod` | MONTHS | User's investment timeframe |
 
@@ -1137,7 +1150,7 @@ This amplification bypassed every earlier safeguard (`BatchErrorTracker`, `fetch
 | **Notifications** | `BackgroundStooqRunPolicyTest`, `NotificationAlarmSchedulerTest`, `NotificationBootstrapWorkerUnitTest`, `NotificationDiagnosticsRepositoryLogTest`, `NotificationIntentFactoryTest`, `NotificationPublisherTest`, `NotificationQueueProcessorTest`, `NotificationWindowWorkerTest`, `NotificationWindowRunnerTest`, `PremarketQuoteRunnerTest`, `PremarketQuoteWorkerTest`, `PremarketWindowUtilsTest`, `RobotsTxtCheckRunnerTest`, `RobotsTxtCheckWorkerTest`, `RobotsTxtCheckWorkerUnitTest`, `RobotsTxtCheckWorkerLiveTest` | Scheduling, queue processing, publishing, skip-paths, premarket |
 | **Data/Repository** | `SignalsRepositoryTest`, `MarketMoversRepositoryTest`, `SignalEventDaoTest`, `IntradayDataCacheDaoTest`, `StockNewsJsonTest`, `StockRepositoryTest`, `WatchlistRepositoryTest`, `SearchHistoryRepositoryTest`, `SignalEventsRepositoryTest`, `NotesRepositoryTest`, `NotificationStateRepositoryTest`, `StockOverviewCacheRepositoryTest`, `IntradayDataCacheRepositoryTest`, `MarketMoversCacheRepositoryTest`, `StockDetailCacheRepositoryTest` | Signal persistence, cooldown, caching, all repository delegates |
 | **Compliance** | `RobotsTxtCheckWorkerTest`, `RobotsTxtCheckWorkerUnitTest`, `RobotsTxtCheckWorkerLiveTest`, `StooqBlockReporterTest` | robots.txt validation, block notifications |
-| **Translation** | `NewsTranslationServiceTest` | Model detection, download |
+| **AI model** | `LocalModelServiceTest` | Pinned download (resume, size and SHA-256 checks), GPU/CPU choice, prompt cutting |
 | **Integration** | `DataAccumulationIntegrationTest` | End-to-end intraday accumulation |
 | **UI** | `SearchFormattingTest` | Price/percent formatting |
 | **Export** | `IntradayDataExporterTest` | CSV export |
@@ -1156,7 +1169,7 @@ This amplification bypassed every earlier safeguard (`BatchErrorTracker`, `fetch
 | **Settings** | `SettingsFlowIsolationIntegrationTest` |
 | **Domain** | `IndicatorAlertJsonTest` |
 | **UI** | `UiScreenCoverageTest`, `DeepLinkNavigationTest` |
-| **Translation** | `NewsTranslationServiceLiveTest` |
+| **AI model** | `LocalModelServiceLiveTest` (needs the model on the device) |
 
 ### 16.3 — Testing Patterns
 
@@ -1176,8 +1189,8 @@ This amplification bypassed every earlier safeguard (`BatchErrorTracker`, `fetch
 | Area | Initial Design | Current Implementation |
 |------|---------------|----------------------|
 | **Background Scheduling** | WorkManager for periodic background fetches | **AlarmManager + `WindowRunService` + WorkManager workers**, with receiver-side cache-only pre-notify bookkeeping and a dedicated background Stooq FIFO |
-| **AI Scoring** | Not in initial spec | **Gemma3-1B-IT local LLM** with prompt engineering, 10-min cache, memory-aware prompt sizing |
-| **Onboarding** | Permission + disclaimers | **LLM download flow** (584MB) + holding period selection |
+| **AI Scoring** | Not in initial spec | **Gemma 4 E2B local LLM** (thinking setting, off by default) with prompt engineering, 10-min cache, memory-aware prompt sizing |
+| **Onboarding** | Permission + disclaimers | **LLM download flow** (about 2.6 GB, Wi-Fi) + holding period selection |
 | **Signal Model** | Unspecified algorithm | **7-rule model** (only fired rules count; MACD and Bollinger flipped on daily bars since 2026-12-15) + **likely-range band** and **unusual-move flag** on the detail screen (flag also on watchlist cards); Gemma's AI score shown separately, no longer replacing the badge |
 | **Holding Period** | Not in initial spec | **Adaptive indicator windows** (HOURS→YEARS) affecting all technical analysis |
 | **Premarket Data** | Not in initial spec | **Premarket quote sampling** (5 samples, 10-min intervals before market open) |
@@ -1269,8 +1282,9 @@ Based on comparison with the initial design document:
 | `SearchRepository` | repository | Search delegation + history tracking |
 | `AiSignalScorer` | ai | LLM prompt building, caching, response parsing |
 | `SettingsRepository` | settings | DataStore preferences for all user settings |
-| `NewsTranslationService` | translation | LLM model lifecycle (detect, download, validate) |
-| `LiteRtLlmRuntime` | translation | LiteRT-LM runtime wrapper for Gemma3 |
+| `LocalModelService` | translation (package name kept) | On-device model lifecycle: pinned download with resume, size and SHA-256 check, GPU/CPU start, generation |
+| `LocalModelSpec` | translation | The pinned model (Gemma 4 E2B): file, URL, size, SHA-256, token limit |
+| `LiteRtLlmRuntime` | translation | LiteRT-LM 0.16.1 runtime wrapper (thinking switch, answer budget) |
 | `StooqApi` | stooq/network | Retrofit interface for all Stooq endpoints |
 | `StooqRepository` | stooq/repository | Daily + intraday data fetching with CSV parsing |
 | `StooqSearchRepository` | stooq/repository | Search with campaign ID caching |
@@ -1302,12 +1316,12 @@ Based on comparison with the initial design document:
 
 | ViewModel | Screen | Key Dependencies |
 |-----------|--------|-----------------|
-| `StockDetailViewModel` | StockDetailScreen | StockRepository, SignalsRepository, WatchlistRepository, SettingsRepository, NewsTranslationService, IntradayDataExporter |
+| `StockDetailViewModel` | StockDetailScreen | StockRepository, SignalsRepository, WatchlistRepository, SettingsRepository, IntradayDataExporter |
 | `WatchlistViewModel` | WatchlistScreen | WatchlistRepository, StockRepository, SignalsRepository, SettingsRepository, DiagnosticsRepository, StooqRequestBlocker |
 | `MarketMoversViewModel` | MarketMoversScreen | MarketMoversRepository, WatchlistRepository, StockRepository, StooqRepository |
 | `SignalsFeedViewModel` | SignalsFeedScreen | SignalsRepository |
-| `SettingsViewModel` | SettingsScreen | SettingsRepository, NotificationTestSender, NotificationScheduler, DiagnosticsRepository, StooqRequestBlocker, NewsTranslationService |
-| `OnboardingViewModel` | OnboardingRoute | SettingsRepository, NewsTranslationService |
+| `SettingsViewModel` | SettingsScreen | SettingsRepository, NotificationTestSender, NotificationScheduler, DiagnosticsRepository, StooqRequestBlocker, LocalModelService |
+| `OnboardingViewModel` | OnboardingRoute | SettingsRepository, LocalModelService |
 | `NotesViewModel` | NotesScreen | NotesRepository |
 | `AppStateViewModel` | StockSignalApp | SettingsRepository (onboardingCompleted flag) |
 

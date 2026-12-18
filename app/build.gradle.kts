@@ -338,7 +338,8 @@ tasks.register("pushAiModel") {
     }
 }
 
-if (hasProperty("pushAiModel")) {
+// Only the -PpushAiModel option counts: hasProperty() would also see the pushAiModel task registered above.
+if (providers.gradleProperty("pushAiModel").isPresent) {
     tasks.matching { it.name == "connectedDebugAndroidTest" }
         .configureEach { dependsOn("pushAiModel") }
 }

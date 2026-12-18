@@ -80,3 +80,96 @@ T6 buybacks; T7 low accruals; T8 opportunistic insider buying; T9 analyst upgrad
 sentiment (Gemma); T11 stock pickers B–G (value + profitability, quality, Piotroski among cheap stocks, magic formula,
 shareholder yield, value + momentum) and their 63 combinations, the best chosen on 2011–18 and tested once on
 2019–26. Results go to `results/allatonce/RESULTS.md` in the lab, then here and in the lab's REPORT/TESTS.
+
+## Results (run 2026-12-16 23:20 MST; the lab's `results/allatonce/RESULTS.md`)
+
+**No signal passed, so nothing enters the score** (29A, 72A). How to read the table:
+- **Excess a year after costs**: how much more (or less) than holding every eligible stock in equal amounts (holding
+  earned +11.60% a year, rebalanced daily). +3.00% means about $300 a year more on $10,000.
+- **95% range**: the true yearly edge falls in it 95 times in 100 if the test were repeated on similar data; a range
+  that includes zero can't be told from luck.
+- **Holm p**: the chance of a result this good by luck, adjusted for running 10 tests at once (one good-looking result
+  in 10 tries can be luck). A pass needs a Holm p below 0.025.
+
+| Test | Excess a year after costs | 95% range | 2011–18 | 2019–26 | Holm p |
+|---|---|---|---|---|---|
+| T1 earnings surprise, top 10%, hold 60 days | +3.19% | [+0.24, +6.48] | +3.46% | +2.91% | 0.140 |
+| T2 revenue surprise, top 10%, hold 60 days | +4.11% | [+0.13, +8.67] | +6.48% | +1.73% | 0.216 |
+| T3 big up-move on an earnings day, hold 21 days | −0.51% | [−4.86, +5.33] | +1.95% | −3.00% | 1.000 |
+| T5 earnings-month premium | −0.40% | [−2.55, +1.96] | +0.17% | −0.97% | 1.000 |
+| T6 buybacks, top 10% | +0.50% | [−3.61, +4.66] | +2.87% | −1.89% | 1.000 |
+| T7 low accruals | −3.24% | [−12.22, +5.09] | −0.03% | −6.49% | 1.000 |
+| T8 opportunistic insider buying, hold 21 days | −4.04% | [−6.35, −1.43] | −1.89% | −6.21% | 1.000 |
+| T9 analyst upgrade headlines, hold 21 days | −1.57% | [−3.79, +0.80] | −1.82% | −0.23% | 1.000 |
+| T10 news sentiment > 0 (Gemma 4 E2B, 5% sample), hold 5 days | −11.61% | [−16.65, −7.01] | −11.36% | −12.94% | 1.000 |
+| T10 with FinBERT (all headlines; report only) | −7.91% | [−9.42, −6.21] | −7.78% | −8.59% | – |
+| T10 with VADER (all headlines; report only) | −8.85% | [−10.45, −7.42] | −9.06% | −7.76% | – |
+| T10 with Loughran–McDonald (all headlines; report only, run 2026-12-17) | −9.46% | [−13.05, −6.48] | −10.20% | −5.49% | – |
+| T11 stock-picker combination chosen on 2011–18 (C+F+G), tested 2019–26 | +3.96% | [−3.04, +12.06] | +5.68% (chosen there) | +3.96% | 1.000 |
+
+**Chance each rule really helps** (report only, 2026-12-17, lab `scripts/chance_of_helping.py`, `results/allatonce/CHANCE.md`).
+A p value is not that chance. Holm p 0.140 for T1 means: if none of the 10 rules really helped, the best of them
+would look at least this good by luck about 14 times in 100. The chance a rule helps depends on what one believed
+before: with no prior view it is about 1 − p; starting skeptical (such rules usually have no edge after costs, real
+ones about ±2% a year), the data give T1 earnings surprise a 94% chance of beating holding after costs, about +1.95%
+a year expected, and T2 revenue surprise 90%, about +1.88%; starting very skeptical (±1% a year), 86% / +0.90% and
+78% / +0.72%. The next best, T11's picker combination, 68% / +0.84% (skeptical); T6 buybacks 56%; every other rule
+below 50%. On 2019–26 alone, after 2011–18 picked them (31A), T1 was +2.91% [−2.16, +8.84] and T2 +1.73%
+[−4.97, +9.48].
+
+**Added to the score anyway, tested two ways** (owner's 105A, lab §15, pre-registered, 2026-12-17). A stock is
+"flagged" for 60 trading days after a top-10% earnings or revenue surprise. Design S, a separate part: when a flag is
+on, score = (1 − w) × badge + w × E (E = 60 with one flag, 100 with both); otherwise the badge as today. Design R:
+rules 8 and 9 inside the 7 (+20 or +40 points while flagged). Followed stock by stock as the autopilot will (start in
+cash, buy on Buy, sell on Sell, one day late, after costs), against today's badge on the same stocks and days:
+2011–18 picked S at half weight (+0.30% a year [+0.16, +0.46]; S(1/3) +0.28%, S(2/5) +0.29%, R(40) +0.21%, R(20)
+−0.08%); **on 2019–26 it beat today's badge by +0.36% a year [+0.11, +0.63] (p 0.003), so it is built in P2.** It
+still trails holding the same stocks: −0.99% a year [−2.79, +0.59] (today's badge −1.35% [−3.34, +0.45]). The gain
+is in the Buys: held 21 days they beat today's Buys by 5.56% a year [+0.47, +10.56]. Flags are on for 11.3% of
+stock-days; with one, the score is half the badge plus 30, so a flagged stock shows Buy unless the rules point down.
+
+**Does Gemma's AI score predict?** (owner's 107A, lab §16, pre-registered, 2026-12-17). 1,500 stock-days of 2011–2020
+that had headlines, scored with the app's new lean prompt (106A) exactly as the app builds it. Rank correlation with
+the next 63 trading days' return minus the average stock's (one day late; +1 would be a perfect ranking, 0 none):
+AI score +0.034 [−0.003, +0.079], not clearly above zero; the rule score −0.061 [−0.111, −0.015], so higher badge
+scores were followed by worse three months; AI minus rule +0.095 [+0.043, +0.152]: **the AI score beats the badge,
+mostly because the badge ranks backwards.** Over 21 days the AI score was −0.046 [−0.102, +0.012]. AI Buys (154)
+beat the average stock by +0.42% per 63 days [−1.59, +2.40] after costs; its 33 Sells did better than average, so
+selling on them didn't help.
+
+**A frontier model** (owner's request 2026-12-18, lab §17, pre-registered): 500 of those stock-days, with the ticker,
+the dates and the company's first name-word hidden, scored by Claude Opus 5.5 through `claude -p` with every tool off,
+and by Gemma on the same hidden prompts. Rank correlation with the next 63 days' excess: Opus +0.028 [−0.073, +0.138],
+Gemma +0.013 [−0.113, +0.120]; Opus minus Gemma +0.014 [−0.081, +0.119]: no better. Opus's 27 Sells were followed by
+better-than-average returns (+4.90% over 63 days [−4.87, +19.49]), so a frontier model's Sells didn't help either.
+Opus named the right company in 18 of 30 hidden prompts, so on these years a good result could have been hindsight;
+none came. A clean test needs data after the model's training: the owner chose (109A) a forward test once the keys
+and P2's data are in, with both models scoring a fixed list of stocks daily and each score checked after 3 months.
+
+What it means for the app:
+- **Earnings and revenue surprises** came closest and beat holding in both halves, but not by enough to rule out luck
+  once 10 tests are counted, and the newer half was weaker. They stay facts on the Overview (34A) and, since §15,
+  also enter the score as a separate part at half weight while a top-10% surprise is fresh (P2).
+- **News sentiment** (T10): stocks with positive headlines did slightly worse than holding even before costs (−0.97% a
+  year; FinBERT +1.53%, VADER +0.17%), and holding each for 5 days cost 10.60% a year. This tests headlines alone, not
+  Gemma's full AI score, which remains untested; the autopilot follows that AI score (92A) on paper only.
+- **News sentiment, all four scorers on the same headlines** (§13b, 2026-12-17, report only; Gemma's 5% sample, so
+  only the labels differ): Gemma −11.61% a year [−16.65, −7.01], FinBERT −10.67% [−15.93, −5.03], VADER −11.91%
+  [−16.20, −8.07], Loughran–McDonald −17.13% [−22.84, −11.78]. Before costs: −0.97%, +0.40%, −0.67% and −5.11%; a
+  5-day hold costs 11–12% a year. The scorers agree on 44–61% of headlines (Gemma–FinBERT 59.9%, Gemma–VADER 47.5%,
+  Gemma–LM 44.4%, FinBERT–VADER 51.8%, FinBERT–LM 61.0%, VADER–LM 61.1%), and Gemma calls far more headlines positive
+  (49.5%) than FinBERT (27.6%), VADER (32.8%) or Loughran–McDonald (9.7%). No scorer made headline sentiment pay.
+- **The band on earnings days** (T4, not a return test): only 43.8% of earnings-day moves stayed inside the app's 80%
+  one-day band (142,090 earnings days; 85.5% on other days). A band 2.83 times wider on earnings days, fitted on
+  2011–18, held 79.5% of the 88,654 earnings days of 2019–26 (target 75–85%): useful, and it needs the earnings dates
+  that come with Finnhub. The owner chose to build it in P2 (102A) and asked whether the longer bands need it (§14,
+  2026-12-17, report only; 2019–26 windows that contain an earnings day, the same k = 2.83): the 1-week band held
+  60.6% unwidened and 77.9% widened (helps); the 1-month band 75.4% and 81.1% (not needed by the rule, as 75.4% is
+  already inside 75–85%, though widening lands closer to 80%); the 3-month band 83.4% and 85.3% (not needed: widening
+  overshoots). Windows without an earnings day held 84–86% at every length. The owner chose (2026-12-17) to widen the
+  1-week and 1-month bands as well, in P2.
+- **Which bar earns more (31A)**: applied to 2011–18, the 95% bar picked T1 and T2, which averaged +2.32% a year on
+  2019–26; the looser 90% bar added T6 and T11 and averaged +1.68%. The stricter bar did better.
+- Costs follow §13's wording (equal weights every day, costs on actual turnover), so the short holds pay a lot: before
+  costs T3 was +6.41% and T8 +2.87% a year. The price file holds only stocks still listed in December 2026, which
+  flatters cheap stocks (T11 especially).

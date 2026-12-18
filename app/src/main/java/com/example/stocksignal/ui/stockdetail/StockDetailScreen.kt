@@ -137,12 +137,6 @@ fun StockDetailRoute(
             android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
         }
     }
-    LaunchedEffect(state.translationToastMessage) {
-        state.translationToastMessage?.let { message ->
-            android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
-            viewModel.clearTranslationToast()
-        }
-    }
 
     StockDetailScreen(
         state = state,
@@ -157,9 +151,6 @@ fun StockDetailRoute(
         onRemoveTag = viewModel::removeTag,
         onAddNote = onAddNote,
         onShare = onShare,
-        onRetryTranslationDownload = viewModel::retryTranslationDownload,
-        onDownloadOfflineModel = viewModel::requestOfflineModelDownload,
-        onDismissTranslationPrompt = viewModel::dismissTranslationPrompt,
         onExportData = {
             // Create export file in Downloads directory
             val downloadsDir = android.os.Environment.getExternalStoragePublicDirectory(
@@ -187,9 +178,6 @@ fun StockDetailScreen(
     onRemoveTag: (String) -> Unit,
     onAddNote: (String) -> Unit,
     onShare: (String, String?) -> Unit,
-    onRetryTranslationDownload: () -> Unit,
-    onDownloadOfflineModel: () -> Unit,
-    onDismissTranslationPrompt: () -> Unit,
     onExportData: () -> Unit,
     selectedTab: StockDetailTab? = null,
     onSelectedTabChange: ((StockDetailTab) -> Unit)? = null,
@@ -304,14 +292,7 @@ fun StockDetailScreen(
             when (activeTab) {
                 StockDetailTab.OVERVIEW -> OverviewTab(state = state)
                 StockDetailTab.METRICS -> MetricsTab(indicators = state.indicators, range = state.range)
-                StockDetailTab.NEWS -> NewsTab(
-                    news = state.news,
-                    translationMessage = state.translationMessage,
-                    showTranslationRetry = state.showTranslationRetry,
-                    showDownloadOfflineModel = !state.localModelAvailable,
-                    onRetryTranslationDownload = onRetryTranslationDownload,
-                    onDownloadOfflineModel = onDownloadOfflineModel
-                )
+                StockDetailTab.NEWS -> NewsTab(news = state.news)
                 StockDetailTab.SIGNALS -> SignalsTab(signal = state.signal, range = state.scoringRange ?: state.range)
                 StockDetailTab.HISTORY -> HistoryTab(
                     history = state.history,
@@ -361,42 +342,6 @@ fun StockDetailScreen(
             onAddTag = onAddTag,
             onRemoveTag = onRemoveTag,
             onDismiss = { showTagSheet = false }
-        )
-    }
-
-    if (state.showTranslationPrompt) {
-        val promptTitle = state.translationPromptTitle ?: "Download translation and scoring model"
-        val promptMessage = state.translationPromptMessage
-            ?: "Download the 1B offline model to translate headlines?"
-        val isDownloading = state.translationDownloadInProgress
-        AlertDialog(
-            onDismissRequest = onDismissTranslationPrompt,
-            title = { Text(promptTitle) },
-            text = {
-                Column {
-                    Text(promptMessage)
-                    if (isDownloading) {
-                        Spacer(modifier = Modifier.height(8.dp))
-                        if (state.translationPromptType == TranslationPromptType.LOCAL_MODEL) {
-                            val percent = state.translationDownloadProgress ?: 0
-                            LinearProgressIndicator(progress = { (percent / 100f).coerceIn(0f, 1f) })
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(text = "$percent%")
-                        } else {
-                            LinearProgressIndicator()
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                if (state.translationPromptType == TranslationPromptType.LOCAL_MODEL && !isDownloading) {
-                    TextButton(onClick = onRetryTranslationDownload) { Text("Download") }
-                }
-            },
-            dismissButton = {
-                val dismissLabel = if (isDownloading) "Hide" else "Not now"
-                TextButton(onClick = onDismissTranslationPrompt) { Text(dismissLabel) }
-            }
         )
     }
 }
@@ -820,63 +765,18 @@ private fun MetricsTab(indicators: TechnicalIndicators?, range: ChartRange) {
 }
 
 @Composable
-private fun NewsTab(
-    news: List<StockNewsItem>,
-    translationMessage: String?,
-    showTranslationRetry: Boolean,
-    showDownloadOfflineModel: Boolean,
-    onRetryTranslationDownload: () -> Unit,
-    onDownloadOfflineModel: () -> Unit
-) {
+private fun NewsTab(news: List<StockNewsItem>) {
     val uriHandler = LocalUriHandler.current
     StockCard(modifier = Modifier.testTag("stock_content_news")) {
         Text(text = "News", style = MaterialTheme.typography.headlineMedium)
         Spacer(modifier = Modifier.height(8.dp))
         
-        // Show translation error/warning message prominently
-        translationMessage?.let { message ->
-            val isError = message.contains("incompatible", ignoreCase = true) || 
-                         message.contains("failed", ignoreCase = true)
-            Surface(
-                color = if (isError) {
-                    MaterialTheme.colorScheme.errorContainer
-                } else {
-                    MaterialTheme.colorScheme.surfaceVariant
-                },
-                shape = MaterialTheme.shapes.small,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (isError) {
-                        MaterialTheme.colorScheme.onErrorContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    modifier = Modifier.padding(8.dp)
-                )
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-        }
-        
-        if (showDownloadOfflineModel || showTranslationRetry) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (showDownloadOfflineModel) {
-                    TextButton(onClick = onDownloadOfflineModel) { Text("Download offline model") }
-                }
-                if (showTranslationRetry) {
-                    TextButton(onClick = onRetryTranslationDownload) { Text("Try download again") }
-                }
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-        }
         if (news.isEmpty()) {
             Text(text = "No recent headlines available.", style = MaterialTheme.typography.bodySmall)
             return@StockCard
         }
         news.forEachIndexed { index, item ->
-            val displayTitle = item.translatedTitle?.takeIf { it.isNotBlank() } ?: item.title
+            val displayTitle = item.title
             val searchUrl = buildGoogleSearchUrl(displayTitle)
             if (index > 0) {
                 Spacer(modifier = Modifier.height(10.dp))
@@ -887,7 +787,7 @@ private fun NewsTab(
                     .clickable { uriHandler.openUri(searchUrl) }
             ) {
                 Text(text = displayTitle, style = MaterialTheme.typography.bodyMedium)
-                if (item.translatedTitle.isNullOrBlank()) {
+                run {
                     val meta = buildString {
                         // Format publishedAt in local phone timezone
                         item.publishedAt?.let { instant ->

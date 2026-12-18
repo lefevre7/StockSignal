@@ -302,7 +302,6 @@ class PremarketWindowUtilsTest {
             signalSensitivity = SignalSensitivity(60, 60, -60),
             selectedChartRange = ChartRange.SIX_MONTH,
             immediatePostsEnabled = false,
-            offlineTranslationEnabled = true,
             onboardingCompleted = false,
             holdingPeriod = HoldingPeriod.MONTHS
         )

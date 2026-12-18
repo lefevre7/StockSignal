@@ -16,8 +16,6 @@ object StockNewsJson {
             item.publishedAt?.let { json.put("publishedAt", it.toString()) }
             item.source?.let { json.put("source", it) }
             item.url?.let { json.put("url", it) }
-            item.translatedTitle?.let { json.put("translatedTitle", it) }
-            item.translatedPublishedAtText?.let { json.put("translatedPublishedAtText", it) }
             array.put(json)
         }
         return array.toString()
@@ -41,9 +39,7 @@ object StockNewsJson {
                 publishedAtText = json.optString("publishedAtText"),
                 publishedAt = publishedAt,
                 source = json.optString("source").ifBlank { null },
-                url = json.optString("url").ifBlank { null },
-                translatedTitle = json.optString("translatedTitle").ifBlank { null },
-                translatedPublishedAtText = json.optString("translatedPublishedAtText").ifBlank { null }
+                url = json.optString("url").ifBlank { null }
             )
         }
     }

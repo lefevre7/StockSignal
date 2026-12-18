@@ -90,11 +90,14 @@ class UiScreenCoverageTest {
                 isDownloadingModel = true,
                 onSendTestNotification = { sendTestCount++ },
                 onCheckWorkerStatus = { checkStatusCount++ },
-                onForceScheduleWorkers = { forceScheduleCount++ }
+                onForceScheduleWorkers = { forceScheduleCount++ },
+                modelRunsOn = "GPU"
             )
         }
 
         composeRule.onNodeWithText("Settings").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_ai_runs_on"))
+        composeRule.onNodeWithText("Runs on: GPU").assertExists()
         composeRule.onNodeWithTag("settings_list")
             .performScrollToNode(hasText("Downloading: 42%"))
         assertTrue(composeRule.onAllNodesWithText("Downloading: 42%").fetchSemanticsNodes().isNotEmpty())
@@ -110,6 +113,62 @@ class UiScreenCoverageTest {
         assertEquals(1, checkStatusCount)
         assertEquals(1, forceScheduleCount)
         assertEquals(0, downloadModelCount)
+    }
+
+    @Test
+    fun settingsScreen_asksBeforeDownloadingOnMobileData() {
+        var downloadAnyway = 0
+        var cancelled = 0
+        var ask by mutableStateOf(true)
+
+        composeRule.setStockSignalContent {
+            SettingsScreen(
+                settings = sampleAppSettings(),
+                onHoldingPeriodChange = {},
+                onFrequencyChange = {},
+                onNotificationTypeToggle = { _, _ -> },
+                onQuietHoursToggle = {},
+                onQuietHoursChange = { _, _ -> },
+                onScheduleWindowChange = {},
+                onWeeklyDayChange = {},
+                onSnoozeDurationChange = {},
+                onSignalSensitivityChange = {},
+                onImmediatePostsToggle = {},
+                onAiThinkingToggle = {},
+                onDeleteAiModel = {},
+                onDownloadModel = {},
+                getModelInfo = { "Gemma 4 E2B" to "Not downloaded" },
+                isModelDownloaded = false,
+                modelDownloadProgress = null,
+                isDownloadingModel = false,
+                onSendTestNotification = {},
+                onCheckWorkerStatus = {},
+                onForceScheduleWorkers = {},
+                askMobileDataForModel = ask,
+                onDownloadModelOnMobileData = {
+                    downloadAnyway++
+                    ask = false
+                },
+                onCancelModelDownload = {
+                    cancelled++
+                    ask = false
+                }
+            )
+        }
+
+        composeRule.onNodeWithText("Not on Wi-Fi").assertIsDisplayed()
+        composeRule.onNodeWithTag("ai_model_download_anyway").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithText("Not on Wi-Fi").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.runOnUiThread { ask = true }
+        composeRule.onNodeWithText("Cancel").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithText("Not on Wi-Fi").fetchSemanticsNodes().isEmpty()
+        }
+
+        assertEquals(1, downloadAnyway)
+        assertEquals(1, cancelled)
     }
 
     @Test
@@ -419,15 +478,13 @@ class UiScreenCoverageTest {
     }
 
     @Test
-    fun stockDetailScreen_coversTabsAlertSheetAndTranslationPrompt() {
+    fun stockDetailScreen_coversTabsAndAlertSheet() {
         var selectedRange: String? = null
         var addNoteTicker: String? = null
         var shareTicker: String? = null
         var alertLoads = 0
         var alertSaves = 0
-        var retryDownloads = 0
-        var dismissPromptCount = 0
-        var state by mutableStateOf(sampleStockDetailUiState(openAlerts = true, showTranslationPrompt = true))
+        var state by mutableStateOf(sampleStockDetailUiState(openAlerts = true))
         var selectedTab by mutableStateOf(StockDetailTab.OVERVIEW)
 
         composeRule.setStockSignalContent {
@@ -447,15 +504,6 @@ class UiScreenCoverageTest {
                 onRemoveTag = {},
                 onAddNote = { addNoteTicker = it },
                 onShare = { ticker, _ -> shareTicker = ticker },
-                onRetryTranslationDownload = { retryDownloads++ },
-                onDownloadOfflineModel = {},
-                onDismissTranslationPrompt = {
-                    dismissPromptCount++
-                    state = state.copy(
-                        showTranslationPrompt = false,
-                        translationDownloadInProgress = false
-                    )
-                },
                 onExportData = {},
                 selectedTab = selectedTab,
                 onSelectedTabChange = { selectedTab = it }
@@ -491,11 +539,6 @@ class UiScreenCoverageTest {
         assertTrue(composeRule.onAllNodesWithTag("stock_score_pending").fetchSemanticsNodes().isEmpty())
         composeRule.onNodeWithText("Indicator alerts").assertIsDisplayed()
         composeRule.onNodeWithText("Save").performClick()
-        composeRule.onNodeWithText("Download translation and scoring model").assertIsDisplayed()
-        composeRule.onNodeWithText("Hide").performClick()
-        composeRule.waitUntil(timeoutMillis = 5_000) {
-            composeRule.onAllNodesWithText("Download translation and scoring model").fetchSemanticsNodes().isEmpty()
-        }
         composeRule.onNodeWithTag("stock_range_6m").performScrollTo().performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) { selectedRange == "6M" }
         assertTrue(
@@ -527,8 +570,6 @@ class UiScreenCoverageTest {
 
         assertEquals(2, alertLoads)
         assertEquals(1, alertSaves)
-        assertEquals(0, retryDownloads)
-        assertEquals(1, dismissPromptCount)
         assertEquals("5D", selectedRange)
         assertEquals("AAPL", addNoteTicker)
         assertEquals("AAPL", shareTicker)

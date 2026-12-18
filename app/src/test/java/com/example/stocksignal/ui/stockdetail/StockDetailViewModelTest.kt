@@ -17,7 +17,6 @@ import com.example.stocksignal.data.settings.SettingsRepository
 import com.example.stocksignal.data.settings.SignalSensitivity
 import com.example.stocksignal.data.settings.SnoozeDurationOption
 import com.example.stocksignal.data.stooq.model.Result
-import com.example.stocksignal.data.translation.NewsTranslationService
 import com.example.stocksignal.domain.export.ExportResult
 import com.example.stocksignal.domain.export.IntradayDataExporter
 import com.example.stocksignal.domain.model.AiScoreReason
@@ -72,7 +71,6 @@ class StockDetailViewModelTest {
     private val signalsRepository = mockk<SignalsRepository>()
     private val watchlistRepository = mockk<WatchlistRepository>()
     private val settingsRepository = mockk<SettingsRepository>()
-    private val translationService = mockk<NewsTranslationService>()
     private val intradayDataExporter = mockk<IntradayDataExporter>()
 
     private lateinit var settingsFlow: MutableStateFlow<AppSettings>
@@ -80,13 +78,6 @@ class StockDetailViewModelTest {
     private lateinit var historyFlow: MutableStateFlow<List<NotificationEvent>>
 
     private var storedWatchlistEntry: WatchlistItemEntity? = null
-    private var localModelUsable = false
-    private var localModelIncompatible = false
-    private var localModelIncompatibilityMessage: String? = null
-    private var warningMessage: String? = null
-    private var onWifi = true
-    private var enoughStorage = true
-    private var downloadSucceeds = true
 
     @Before
     fun setUp() {
@@ -104,9 +95,6 @@ class StockDetailViewModelTest {
         every { settingsRepository.settingsFlow } returns settingsFlow
         coEvery { settingsRepository.setSelectedChartRange(any()) } answers {
             settingsFlow.value = settingsFlow.value.copy(selectedChartRange = firstArg())
-        }
-        coEvery { settingsRepository.setOfflineTranslationEnabled(any()) } answers {
-            settingsFlow.value = settingsFlow.value.copy(offlineTranslationEnabled = firstArg())
         }
 
         every { watchlistRepository.watchlistFlow } returns watchlistFlow
@@ -131,41 +119,10 @@ class StockDetailViewModelTest {
         coEvery { stockRepository.refreshIntradayHistory(any(), any()) } just runs
         coEvery { stockRepository.getStockOverview(any(), any()) } returns
             Result.Error(IllegalStateException("Overview unavailable"), "Overview unavailable")
-        coEvery { stockRepository.updateOverviewNews(any(), any()) } just runs
         coEvery { stockRepository.getDailyHistory(any(), any()) } returns
             Result.Error(IllegalStateException("Daily history unavailable"), "Daily history unavailable")
 
         coEvery { intradayDataExporter.exportToCSV(any(), any()) } returns ExportResult.NoData
-
-        coEvery { translationService.isLocalModelAvailable() } answers { localModelUsable }
-        coEvery { translationService.isLocalModelUsable() } answers { localModelUsable }
-        every { translationService.getLocalModelRequiredBytes() } returns 584_417_280L
-        every { translationService.getLocalModelExpectedBytes() } returns 584_417_280L
-        every { translationService.getLocalModelSha256() } returns "abc123"
-        every { translationService.getLocalModelFilePath() } returns "/tmp/stocksignal-model.litertlm"
-        every { translationService.isLocalModelIncompatible() } answers { localModelIncompatible }
-        every { translationService.getLocalModelIncompatibilityMessage() } answers {
-            localModelIncompatibilityMessage
-        }
-        every { translationService.consumeWarningMessage() } answers {
-            warningMessage.also { warningMessage = null }
-        }
-        every { translationService.hasEnoughStorage(any()) } answers { enoughStorage }
-        every { translationService.isOnWifi() } answers { onWifi }
-        coEvery { translationService.downloadLocalModel(any()) } answers {
-            val progress = firstArg<(Int) -> Unit>()
-            progress(25)
-            progress(100)
-            if (downloadSucceeds) {
-                localModelUsable = true
-                true
-            } else {
-                false
-            }
-        }
-        coEvery { translationService.translateWithLocalModel(any()) } answers {
-            "Translated: ${firstArg<String>()}"
-        }
     }
 
     @After
@@ -294,78 +251,21 @@ class StockDetailViewModelTest {
     }
 
     @Test
-    fun `offline model prompt downloads and translates news when retry succeeds`() = runTest(mainDispatcherRule.dispatcher) {
+    fun `overview news shows the original headlines`() = runTest(mainDispatcherRule.dispatcher) {
         val series = sampleSeries()
-        val translatedSignal = sampleSignal(score = 52, aiScore = 67, summary = "AI translated")
         val news = listOf(sampleNews("Hola mundo"))
-        settingsFlow.value = testSettings(selectedChartRange = ChartRange.ONE_MONTH, offlineTranslationEnabled = true)
+        settingsFlow.value = testSettings(selectedChartRange = ChartRange.ONE_MONTH)
         coEvery { stockRepository.getSeriesForDetail("TSLA", ChartRange.ONE_MONTH, false) } returns Result.Success(series)
         coEvery { stockRepository.getStockOverview("TSLA", false) } returns
             Result.Success(sampleOverview(symbol = "TSLA", news = news))
-        coEvery { signalsRepository.checkCachedSignal("TSLA", series, ChartRange.ONE_MONTH) } returns translatedSignal
-        coEvery {
-            signalsRepository.computeSignal("TSLA", series, ChartRange.ONE_MONTH, any(), false)
-        } returns translatedSignal
 
         val viewModel = createViewModel()
         advanceUntilIdle()
-
         viewModel.setTicker("TSLA")
         advanceUntilIdle()
 
-        assertTrue(viewModel.uiState.value.showTranslationPrompt)
-        assertEquals(TranslationPromptType.LOCAL_MODEL, viewModel.uiState.value.translationPromptType)
-
-        viewModel.requestOfflineModelDownload()
-        advanceUntilIdle()
-        viewModel.retryTranslationDownload()
-        advanceUntilIdle()
-
-        val state = viewModel.uiState.value
-        assertFalse(state.showTranslationPrompt)
-        assertFalse(state.translationDownloadInProgress)
-        assertNull(state.translationDownloadProgress)
-        assertFalse(state.showTranslationRetry)
-        assertTrue(state.localModelAvailable)
-        assertTrue(state.news.all { it.translatedTitle?.startsWith("Translated: ") == true })
-        coVerify {
-            stockRepository.updateOverviewNews(
-                "TSLA",
-                match { items -> items.single().translatedTitle == "Translated: Hola mundo" }
-            )
-        }
-    }
-
-    @Test
-    fun `request download reports wifi requirement when retry cannot start`() = runTest(mainDispatcherRule.dispatcher) {
-        val series = sampleSeries()
-        val aiSignal = sampleSignal(score = 40, aiScore = 58, summary = "Cached")
-        val news = listOf(sampleNews("Czesc swiecie"))
-        onWifi = false
-        settingsFlow.value = testSettings(selectedChartRange = ChartRange.ONE_MONTH, offlineTranslationEnabled = true)
-        coEvery { stockRepository.getSeriesForDetail("NVDA", ChartRange.ONE_MONTH, false) } returns Result.Success(series)
-        coEvery { stockRepository.getStockOverview("NVDA", false) } returns
-            Result.Success(sampleOverview(symbol = "NVDA", news = news))
-        coEvery { signalsRepository.checkCachedSignal("NVDA", series, ChartRange.ONE_MONTH) } returns aiSignal
-        coEvery {
-            signalsRepository.computeSignal("NVDA", series, ChartRange.ONE_MONTH, any(), false)
-        } returns aiSignal
-
-        val viewModel = createViewModel()
-        advanceUntilIdle()
-
-        viewModel.setTicker("NVDA")
-        advanceUntilIdle()
-        viewModel.requestOfflineModelDownload()
-        advanceUntilIdle()
-        viewModel.retryTranslationDownload()
-        advanceUntilIdle()
-
-        val state = viewModel.uiState.value
-        assertEquals("Wi-Fi required to download the 1B offline model.", state.translationMessage)
-        assertTrue(state.showTranslationRetry)
-        assertFalse(state.showTranslationPrompt)
-        assertFalse(state.translationDownloadInProgress)
+        assertEquals(listOf("Hola mundo"), viewModel.uiState.value.news.map { it.title })
+        assertEquals(listOf("3h ago"), viewModel.uiState.value.news.map { it.publishedAtText })
     }
 
     @Test
@@ -643,7 +543,6 @@ class StockDetailViewModelTest {
             signalsRepository = signalsRepository,
             watchlistRepository = watchlistRepository,
             settingsRepository = settingsRepository,
-            translationService = translationService,
             intradayDataExporter = intradayDataExporter,
             savedStateHandle = savedStateHandle
         )
@@ -768,8 +667,7 @@ class StockDetailViewModelTest {
     }
 
     private fun testSettings(
-        selectedChartRange: ChartRange = ChartRange.ONE_DAY,
-        offlineTranslationEnabled: Boolean = true
+        selectedChartRange: ChartRange = ChartRange.ONE_DAY
     ): AppSettings {
         return AppSettings(
             frequency = NotificationFrequency.THREE_PER_DAY,
@@ -802,7 +700,6 @@ class StockDetailViewModelTest {
             ),
             selectedChartRange = selectedChartRange,
             immediatePostsEnabled = false,
-            offlineTranslationEnabled = offlineTranslationEnabled,
             onboardingCompleted = false,
             holdingPeriod = HoldingPeriod.MONTHS
         )

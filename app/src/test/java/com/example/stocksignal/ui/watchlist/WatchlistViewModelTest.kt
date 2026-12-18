@@ -100,7 +100,6 @@ class WatchlistViewModelTest {
         signalSensitivity = SignalSensitivity(60, 60, -60),
         selectedChartRange = ChartRange.ONE_DAY,
         immediatePostsEnabled = false,
-        offlineTranslationEnabled = false,
         onboardingCompleted = true,
         holdingPeriod = period
     )

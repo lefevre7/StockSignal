@@ -70,6 +70,7 @@ import com.example.stocksignal.data.settings.ScheduleWindow
 import com.example.stocksignal.data.settings.ScheduleWindowType
 import com.example.stocksignal.data.settings.SignalSensitivity
 import com.example.stocksignal.data.settings.SnoozeDurationOption
+import com.example.stocksignal.ui.components.MobileDataDownloadDialog
 import com.example.stocksignal.ui.components.StockCard
 import com.example.stocksignal.ui.theme.StockSignalDimens
 import com.example.stocksignal.util.DebugConfig
@@ -113,6 +114,10 @@ fun SettingsRoute(viewModel: SettingsViewModel = hiltViewModel()) {
         isModelDownloaded = viewModel.isModelDownloaded(),
         modelDownloadProgress = state.modelDownloadProgress,
         isDownloadingModel = state.isDownloadingModel,
+        modelRunsOn = state.modelRunsOn,
+        askMobileDataForModel = state.askMobileDataForModel,
+        onDownloadModelOnMobileData = viewModel::downloadModelOnMobileData,
+        onCancelModelDownload = viewModel::cancelMobileDataDownload,
         onSendTestNotification = viewModel::sendTestNotification,
         onCheckWorkerStatus = viewModel::checkWorkerStatus,
         onForceScheduleWorkers = viewModel::forceScheduleWorkers
@@ -148,7 +153,11 @@ fun SettingsScreen(
     stooqBlockedMessage: String? = null,
     onClearError: () -> Unit = {},
     onClearStooqBlocked: () -> Unit = {},
-    onRefreshStooqBlocked: () -> Unit = {}
+    onRefreshStooqBlocked: () -> Unit = {},
+    modelRunsOn: String? = null,
+    askMobileDataForModel: Boolean = false,
+    onDownloadModelOnMobileData: () -> Unit = {},
+    onCancelModelDownload: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -341,6 +350,14 @@ fun SettingsScreen(
                     text = "Gemma 4 E2B runs on your phone for the AI score. It is a 2.6 GB download (Wi-Fi).",
                     style = MaterialTheme.typography.bodySmall
                 )
+                if (modelRunsOn != null) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Runs on: $modelRunsOn",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.testTag("settings_ai_runs_on")
+                    )
+                }
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -350,7 +367,7 @@ fun SettingsScreen(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(text = "Think before scoring", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            text = "More careful, about 30 seconds slower per stock.",
+                            text = "More careful, but about 3 to 6 times slower per stock.",
                             style = MaterialTheme.typography.bodySmall
                         )
                     }
@@ -528,6 +545,14 @@ fun SettingsScreen(
                 )
             }
         }
+    }
+
+    // Outside the list, so the question shows wherever the list is scrolled.
+    if (askMobileDataForModel) {
+        MobileDataDownloadDialog(
+            onDownloadAnyway = onDownloadModelOnMobileData,
+            onCancel = onCancelModelDownload
+        )
     }
 }
 
@@ -1158,7 +1183,7 @@ private fun ModelManagementCard(
             title = { Text("Confirm Download") },
             text = {
                 Text(
-                    "This will download ~584MB over the network. " +
+                    "This will download about 2.6 GB over the network. " +
                     if (isModelDownloaded) {
                         "The existing model will be replaced. Continue?"
                     } else {
