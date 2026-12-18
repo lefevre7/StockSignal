@@ -447,6 +447,32 @@ class NotificationWindowRunnerTest {
         coVerify { signalsRepository.computeSignal("AAPL.US", any(), ChartRange.ONE_MONTH, any(), any(), null) }
     }
 
+    @Test
+    fun `indicator alerts on months in a run without AI never start Gemma`() = runTest {
+        assertAlertsSkipAi(HoldingPeriod.MONTHS)
+    }
+
+    @Test
+    fun `indicator alerts on hours in a run without AI never start Gemma`() = runTest {
+        assertAlertsSkipAi(HoldingPeriod.HOURS)
+    }
+
+    /** The main score and the alert's attached score both ask for cached AI scores only. */
+    private suspend fun assertAlertsSkipAi(period: HoldingPeriod) {
+        val now = LocalDateTime.now()
+        val alerts = IndicatorAlertJson.toJson(
+            listOf(IndicatorAlertSetting(IndicatorMetric.RSI_14, 30.0, AlertDirection.BELOW, enabled = true))
+        )
+        stubWatchlistRun(now, period, eligibleItem().copy(indicatorAlertsJson = alerts))
+        coEvery { stockRepository.getSeries(any(), any(), any(), any()) } returns StooqResult.Success(sampleCandles(now, 25))
+        coEvery { stockRepository.getDailyHistory("AAPL.US", any()) } returns StooqResult.Success(fiveYears(now))
+
+        buildRunner().run("win1", allowAiGeneration = false)
+
+        coVerify(exactly = 2) { signalsRepository.computeSignal("AAPL.US", any(), any(), any(), true, any()) }
+        coVerify(exactly = 0) { signalsRepository.computeSignal(any(), any(), any(), any(), false, any()) }
+    }
+
     private fun stubMoversRun(now: LocalDateTime, holdingPeriod: HoldingPeriod) {
         every { settingsRepository.settingsFlow } returns flowOf(
             settings(setOf(NotificationType.MARKET_MOVERS), holdingPeriod = holdingPeriod)

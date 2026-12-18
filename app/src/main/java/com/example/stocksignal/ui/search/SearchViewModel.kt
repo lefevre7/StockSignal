@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.FlowPreview
@@ -139,6 +140,8 @@ class SearchViewModel @Inject constructor(
         searchJob = viewModelScope.launch {
             queryFlow
                 .debounce(300)
+                // A typed Enter or stray spaces would otherwise go to Stooq as part of the ticker ("AAPL%0A").
+                .map { it.trim() }
                 .distinctUntilChanged()
                 .collectLatest { query ->
                     if (query.isBlank()) return@collectLatest

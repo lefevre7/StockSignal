@@ -94,6 +94,21 @@ class RuleBasedSignalModelTest {
     }
 
     @Test
+    fun `big-move reasons use a decimal point on any phone language, like the chip`() {
+        val saved = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.GERMANY)
+            val quiet = List(120) { 100.0 * kotlin.math.exp(0.01 * kotlin.math.sin(it * 0.7)) }
+            val band = bigMove(dailyCandles(quiet + quiet.last() * 1.08))
+            assertTrue(band.explanation, Regex("was \\d+\\.\\d× this stock").containsMatchIn(band.explanation))
+            val rolling = bigMove(dailyCandles(List(40) { 100.0 + 0.3 * (it % 3) } + 106.0))
+            assertTrue(rolling.explanation, Regex("was \\d+\\.\\d standard deviations").containsMatchIn(rolling.explanation))
+        } finally {
+            java.util.Locale.setDefault(saved)
+        }
+    }
+
+    @Test
     fun `short daily history falls back to the rolling z-score, still faded`() {
         val closes = List(40) { 100.0 + 0.3 * (it % 3) } + 106.0
         val move = bigMove(dailyCandles(closes))

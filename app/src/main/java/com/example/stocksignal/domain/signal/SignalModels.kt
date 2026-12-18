@@ -4,6 +4,7 @@ import com.example.stocksignal.domain.model.ChartRange
 import com.example.stocksignal.domain.model.PriceCandle
 import com.example.stocksignal.domain.model.SignalReason
 import java.time.Duration
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.max
@@ -311,9 +312,9 @@ object RuleBasedSignalModel {
                         title = "Today's move vs its usual size",
                         explanation = (
                             if (bandMultiple != null) {
-                                "Today's move was ${"%.1f".format(abs(returnZScore))}× this stock's usual daily size. "
+                                "Today's move was ${"%.1f".format(Locale.US, abs(returnZScore))}× this stock's usual daily size. "
                             } else {
-                                "Today's return was ${"%.1f".format(abs(returnZScore))} standard deviations from recent returns. "
+                                "Today's return was ${"%.1f".format(Locale.US, abs(returnZScore))} standard deviations from recent returns. "
                             }
                             ) + "In 20 years of daily data big moves were followed by slight pullbacks, so up moves " +
                             "count toward Sell and down moves toward Buy.",

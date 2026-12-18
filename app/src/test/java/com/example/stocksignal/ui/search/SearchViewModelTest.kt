@@ -62,6 +62,25 @@ class SearchViewModelTest {
     }
 
     @Test
+    fun `a typed Enter or spaces are not sent to the search`() = runTest(mainDispatcherRule.dispatcher) {
+        every { searchRepository.recentSearches } returns MutableStateFlow(emptyList())
+        every { watchlistRepository.watchlistFlow } returns MutableStateFlow(emptyList())
+        stubMovers()
+        coEvery { searchRepository.search(any()) } returns Result.Success(emptyList())
+        val viewModel = SearchViewModel(searchRepository, watchlistRepository, marketMoversRepository)
+        advanceUntilIdle()
+
+        viewModel.updateQuery("AAPL")
+        advanceUntilIdle()
+        viewModel.updateQuery(" AAPL\n")
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { searchRepository.search("AAPL") }
+        coVerify(exactly = 0) { searchRepository.search(" AAPL\n") }
+        assertEquals(" AAPL\n", viewModel.uiState.value.query) // the field keeps what was typed
+    }
+
+    @Test
     fun `query success error clear history and watchlist actions update state`() = runTest(mainDispatcherRule.dispatcher) {
         val recentSearches = MutableStateFlow(emptyList<RecentSearch>())
         val watchlistFlow = MutableStateFlow(

@@ -6,6 +6,7 @@ import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.storage.StorageManager
 import android.util.Log
+import androidx.core.content.edit
 import com.example.stocksignal.core.ExternalExecutionGate
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
@@ -13,7 +14,10 @@ import java.io.FileOutputStream
 import java.security.MessageDigest
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -29,7 +33,10 @@ import okhttp3.Request
  *   before any catch) leaves a mark beside the model, and the GPU is not tried again for it. The backend of the last
  *   start is remembered for Settings' "Runs on" line ([getBackendStatus]).
  * - Before a download the app checks free space (too little stops it) and Wi-Fi (mobile data asks first):
- *   [checkBeforeDownload].
+ *   [checkBeforeDownload]. Cancelling the caller (leaving the screen) stops the download; the `.part` file is kept
+ *   and the next download resumes it.
+ * - The runtime is closed (delete, a new download) only while no answer is being generated: closing LiteRT-LM under a
+ *   running answer could crash the app. Lock order: [localInferenceMutex], then [localRuntimeLock].
  */
 @Singleton
 class LocalModelService internal constructor(
@@ -173,6 +180,9 @@ class LocalModelService internal constructor(
                 }
                 try {
                     downloadToPart(onProgress) && finishDownload(onProgress)
+                } catch (e: CancellationException) {
+                    Log.i(TAG, "AI model download stopped; the partial file is kept to resume.")
+                    throw e
                 } catch (e: Exception) {
                     Log.e(TAG, "AI model download failed.", e)
                     false
@@ -181,7 +191,7 @@ class LocalModelService internal constructor(
         }
     }
 
-    private fun downloadToPart(onProgress: (Int) -> Unit): Boolean {
+    private suspend fun downloadToPart(onProgress: (Int) -> Unit): Boolean {
         val expectedBytes = modelSpec.expectedBytes
         var existing = if (partFile.exists()) partFile.length() else 0L
         if (existing >= expectedBytes) {
@@ -209,6 +219,8 @@ class LocalModelService internal constructor(
                     var lastPercent = -1
                     onProgress(percentOf(total))
                     while (true) {
+                        // Stop when the caller is cancelled; what was written stays in the .part file.
+                        currentCoroutineContext().ensureActive()
                         val read = input.read(buffer)
                         if (read == -1) break
                         output.write(buffer, 0, read)
@@ -226,7 +238,7 @@ class LocalModelService internal constructor(
         return true
     }
 
-    private fun finishDownload(onProgress: (Int) -> Unit): Boolean {
+    private suspend fun finishDownload(onProgress: (Int) -> Unit): Boolean {
         val size = partFile.length()
         if (size != modelSpec.expectedBytes) {
             Log.e(TAG, "AI model size mismatch after download. Expected ${modelSpec.expectedBytes}, got $size.")
@@ -239,7 +251,7 @@ class LocalModelService internal constructor(
             partFile.delete()
             return false
         }
-        closeRuntime()
+        closeRuntimeWhenIdle()
         if (modelFile.exists() && !modelFile.delete()) {
             Log.w(TAG, "Failed to delete the existing model before rename.")
         }
@@ -259,9 +271,10 @@ class LocalModelService internal constructor(
     private fun percentOf(bytes: Long): Int =
         ((bytes * 100) / modelSpec.expectedBytes).toInt().coerceIn(0, 100)
 
-    fun deleteLocalModel(): Boolean {
+    /** Deletes the model and everything remembered about it, after any answer being generated has finished. */
+    suspend fun deleteLocalModel(): Boolean {
         return try {
-            closeRuntime()
+            closeRuntimeWhenIdle()
             modelIncompatible = false
             localModelIncompatibilityMessage = null
             partFile.delete()
@@ -270,7 +283,7 @@ class LocalModelService internal constructor(
             runtimeCacheDir.deleteRecursively()
             gpuStartingMark.delete()
             gpuCrashedMark.delete()
-            checkPrefs.edit().clear().apply()
+            checkPrefs.edit { clear() }
             deleted
         } catch (e: Exception) {
             Log.e(TAG, "Failed to delete the AI model.", e)
@@ -309,7 +322,6 @@ class LocalModelService internal constructor(
         }
         return executionGate.withPermit(scope = "llm_inference") {
             withContext(Dispatchers.Default) {
-                val runtime = getOrCreateLocalRuntime() ?: return@withContext null
                 val sampling = LlmSamplingConfig(
                     topK = topK.coerceIn(1, MAX_TOP_K),
                     topP = topP.coerceIn(0.0f, 1.0f).toDouble(),
@@ -317,7 +329,10 @@ class LocalModelService internal constructor(
                     enableThinking = enableThinking,
                     maxOutputTokens = outputBudget
                 )
+                // The runtime is taken while holding the inference lock, so a delete or a new download can't close it
+                // between here and the end of the answer.
                 localInferenceMutex.withLock {
+                    val runtime = getOrCreateLocalRuntime() ?: return@withLock null
                     try {
                         val response = runtime.generate(truncatedPrompt, sampling)
                         if (response.isBlank()) {
@@ -354,10 +369,10 @@ class LocalModelService internal constructor(
         }
         val lastModified = modelFile.lastModified()
         rememberedCheck()?.let { check ->
-            if (check.size == size && check.lastModified == lastModified &&
-                check.sha256.equals(modelSpec.expectedSha256, ignoreCase = true)
-            ) {
-                return check.valid
+            // The hash of this exact file (same size and time) is known: no need to read 2.6 GB again, whether it
+            // matched or not. An empty hash means the last read failed, so that one is tried again.
+            if (check.size == size && check.lastModified == lastModified && check.sha256.isNotEmpty()) {
+                return check.valid && check.sha256.equals(modelSpec.expectedSha256, ignoreCase = true)
             }
         }
         return withContext(Dispatchers.IO) {
@@ -382,12 +397,12 @@ class LocalModelService internal constructor(
     }
 
     private fun rememberCheck(size: Long, lastModified: Long, sha256: String, valid: Boolean) {
-        checkPrefs.edit()
-            .putLong(KEY_SIZE, size)
-            .putLong(KEY_MODIFIED, lastModified)
-            .putString(KEY_SHA, sha256)
-            .putBoolean(KEY_VALID, valid)
-            .apply()
+        checkPrefs.edit {
+            putLong(KEY_SIZE, size)
+            putLong(KEY_MODIFIED, lastModified)
+            putString(KEY_SHA, sha256)
+            putBoolean(KEY_VALID, valid)
+        }
     }
 
     private fun deleteReplacedFiles() {
@@ -485,7 +500,7 @@ class LocalModelService internal constructor(
     }
 
     private fun rememberBackend(backend: LlmBackend) {
-        checkPrefs.edit().putString(KEY_BACKEND, backend.name).apply()
+        checkPrefs.edit { putString(KEY_BACKEND, backend.name) }
     }
 
     private fun isProbablyEmulator(): Boolean {
@@ -541,10 +556,18 @@ class LocalModelService internal constructor(
         modelIncompatible = true
         localModelIncompatibilityMessage = "The ${modelSpec.label} AI model is not usable on this device."
         Log.e(TAG, "${modelSpec.label} marked incompatible. ${e.message}", e)
-        closeRuntime()
+        // Called while holding the inference lock (a failed answer) or the runtime lock (a failed start), so no answer
+        // is using the runtime.
+        closeRuntimeLocked()
     }
 
-    private fun closeRuntime() {
+    /** Closes the runtime once no answer is being generated, then forgets it. */
+    private suspend fun closeRuntimeWhenIdle() {
+        localInferenceMutex.withLock { localRuntimeLock.withLock { closeRuntimeLocked() } }
+    }
+
+    /** Only for callers that already hold [localInferenceMutex] or [localRuntimeLock]. */
+    private fun closeRuntimeLocked() {
         localRuntime?.close()
         localRuntime = null
     }

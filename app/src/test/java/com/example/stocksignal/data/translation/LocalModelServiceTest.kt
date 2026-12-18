@@ -11,6 +11,11 @@ import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -130,6 +135,69 @@ class LocalModelServiceTest {
         assertFalse(service.isLocalModelAvailable())
         assertFalse(service.isLocalModelAvailable())
         assertEquals("", service.getLocalModelSha256())
+    }
+
+    @Test
+    fun `a file whose hash is known to be wrong is not read again`() = runTest {
+        val file = writeModel(payload.reversedArray())
+        assertFalse(service().isLocalModelAvailable())
+        // Same size and time: the remembered (wrong) hash answers, even though the bytes are now right.
+        val modified = file.lastModified()
+        file.writeBytes(payload)
+        file.setLastModified(modified)
+        assertFalse(service().isLocalModelAvailable())
+        // A new time means a new file: it is hashed again and passes.
+        file.setLastModified(modified + 2_000)
+        assertTrue(service().isLocalModelAvailable())
+    }
+
+    @Test
+    fun `stopping a download keeps the partial file and the next download resumes it`() = runTest {
+        server.enqueue(MockResponse().setBody(Buffer().write(payload)).throttleBody(4, 150, TimeUnit.MILLISECONDS))
+        val part = File(modelDir, "test-model.litertlm.part")
+        val service = service()
+
+        val download = launch { service.downloadLocalModel { } }
+        testScheduler.runCurrent() // starts the download on its IO thread
+        val deadline = System.currentTimeMillis() + 10_000
+        while (part.length() == 0L && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        download.cancelAndJoin()
+
+        val kept = part.length()
+        assertTrue("partial file kept ($kept bytes)", kept in 1 until payload.size.toLong())
+        assertFalse(File(modelDir, "test-model.litertlm").exists())
+        Thread.sleep(400)
+        assertEquals("nothing more is written after stopping", kept, part.length())
+
+        server.enqueue(
+            MockResponse().setResponseCode(206).setBody(Buffer().write(payload.copyOfRange(kept.toInt(), payload.size)))
+        )
+        assertTrue(service.downloadLocalModel { })
+        server.takeRequest()
+        assertEquals("bytes=$kept-", server.takeRequest().getHeader("Range"))
+        assertTrue(File(modelDir, "test-model.litertlm").readBytes().contentEquals(payload))
+    }
+
+    @Test
+    fun `delete waits for the answer being generated before closing the model`() = runTest {
+        writeModel()
+        val release = CompletableDeferred<Unit>()
+        val factory = FakeRuntimeFactory(release = release)
+        val service = service(factory = factory)
+
+        val answer = async { service.generateLocalResponse("hi", 0f, 1) }
+        factory.generating.await()
+        val deleting = async { service.deleteLocalModel() }
+        testScheduler.runCurrent() // the delete runs up to the point where it waits for the answer
+        val runtime = factory.runtimes.single()
+        assertFalse("not closed under a running answer", runtime.closed)
+        assertFalse(deleting.isCompleted)
+
+        release.complete(Unit)
+        assertEquals("ok", answer.await())
+        assertTrue(deleting.await())
+        assertTrue(runtime.closed)
+        assertFalse(File(modelDir, "test-model.litertlm").exists())
     }
 
     @Test
@@ -446,30 +514,39 @@ class LocalModelServiceTest {
         private val answer: String = "ok",
         private val failOn: Set<LlmBackend> = emptySet(),
         private val generateError: Exception? = null,
-        private val onCreate: () -> Unit = {}
+        private val onCreate: () -> Unit = {},
+        /** When set, each answer waits for it (to test what happens while an answer is being generated). */
+        private val release: CompletableDeferred<Unit>? = null
     ) : LocalLlmRuntimeFactory {
         val configs = mutableListOf<LocalLlmRuntimeConfig>()
         val runtimes = mutableListOf<FakeRuntime>()
+        /** Completed once an answer has started. */
+        val generating = CompletableDeferred<Unit>()
 
         override fun create(config: LocalLlmRuntimeConfig): LocalLlmRuntime {
             configs += config
             onCreate()
             if (config.backend in failOn) throw IllegalStateException("LiteRT init failed on ${config.backend}")
-            return FakeRuntime(answer, generateError).also { runtimes += it }
+            return FakeRuntime(answer, generateError, release, generating).also { runtimes += it }
         }
     }
 
     private class FakeRuntime(
         private val answer: String,
-        private val generateError: Exception?
+        private val generateError: Exception?,
+        private val release: CompletableDeferred<Unit>? = null,
+        private val generating: CompletableDeferred<Unit>? = null
     ) : LocalLlmRuntime {
         val prompts = mutableListOf<String>()
         val samplings = mutableListOf<LlmSamplingConfig>()
-        var closed = false
+        @Volatile var closed = false
 
         override suspend fun generate(prompt: String, sampling: LlmSamplingConfig): String {
             prompts += prompt
             samplings += sampling
+            generating?.complete(Unit)
+            release?.await()
+            check(!closed) { "generate on a closed runtime" }
             generateError?.let { throw it }
             return answer
         }

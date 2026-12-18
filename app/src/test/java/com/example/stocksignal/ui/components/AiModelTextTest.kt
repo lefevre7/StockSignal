@@ -15,6 +15,17 @@ class AiModelTextTest {
     }
 
     @Test
+    fun `free space uses a decimal point on any phone language`() {
+        val saved = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.GERMANY)
+            assertEquals("Not enough free space: the AI model needs 3.1 GB free.", AiModelText.notEnoughSpace(3_105_777_254L))
+        } finally {
+            java.util.Locale.setDefault(saved)
+        }
+    }
+
+    @Test
     fun `runs-on text names the backend and says when it is only expected`() {
         assertEquals("GPU", AiModelText.runsOn(BackendStatus(LlmBackend.GPU, confirmed = true)))
         assertEquals("CPU (slower)", AiModelText.runsOn(BackendStatus(LlmBackend.CPU, confirmed = true)))

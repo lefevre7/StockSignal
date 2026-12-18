@@ -220,6 +220,30 @@ class WatchlistViewModelTest {
     }
 
     @Test
+    fun `a card waiting for daily bars scores its cached bars when every request fails`() = runTest(mainDispatcherRule.dispatcher) {
+        coEvery { stockRepository.getFreshCachedSeries(symbol, ChartRange.ONE_DAY) } returns Result.Success(intraday)
+        coEvery { stockRepository.getSeries(symbol, ChartRange.ONE_DAY, true, null) } returns
+            Result.Error(Exception("blocked"), "blocked")
+        coEvery { stockRepository.getDailyHistory(symbol, any()) } returns Result.Error(Exception("blocked"), "blocked")
+
+        val card = cards(HoldingPeriod.MONTHS).single()
+
+        assertFalse("the card no longer waits on 'Scoring…'", card.scorePending)
+        coVerify(exactly = 1) {
+            signalsRepository.computeSignal(symbol, intraday, ChartRange.ONE_DAY, null, true, null)
+        }
+        coVerify(exactly = 0) { stockRepository.getStockOverview(any()) }
+    }
+
+    @Test
+    fun `an unexpected error on the live pass also ends 'Scoring…'`() = runTest(mainDispatcherRule.dispatcher) {
+        coEvery { stockRepository.getFreshCachedSeries(symbol, ChartRange.ONE_DAY) } returns Result.Success(intraday)
+        coEvery { stockRepository.getSeries(symbol, ChartRange.ONE_DAY, true, null) } throws IllegalStateException("boom")
+
+        assertFalse(cards(HoldingPeriod.MONTHS).single().scorePending)
+    }
+
+    @Test
     fun `a failure while painting from the cache still fetches live data`() = runTest(mainDispatcherRule.dispatcher) {
         coEvery { stockRepository.getFreshCachedSeries(symbol, ChartRange.ONE_DAY) } returns Result.Success(intraday)
         coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), true, any()) } throws IllegalStateException("cache")

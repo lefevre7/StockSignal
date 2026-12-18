@@ -17,7 +17,7 @@ StockSignal is a local-first Android app that surfaces buy/sell signals for stoc
 - Hilt, Room, DataStore
 - WorkManager + local notifications
 - Retrofit + Stooq data parsing
-- Vico charts
+- Compose Canvas charts (drawn by hand)
 
 ## Architecture overview
 - UI: Compose screens with ViewModels and Compose Navigation.

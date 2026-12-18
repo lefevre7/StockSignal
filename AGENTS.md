@@ -22,7 +22,7 @@ Purpose: Architecture and workflow reference for contributors.
 - Data: Room (v7, 9 entities) caches for market data + DataStore for settings + DataStore for diagnostics.
 - Networking: Retrofit Stooq API + HTML/CSV/JS parsers + OkHttp interceptor chain (rate limiting, blocking, browser spoofing).
 - Signals: 7-rule scoring engine (IndicatorCalculator → RuleBasedSignalModel → SignalEngine); MACD and Bollinger count the other way on daily bars. A Sell or Strong Sell needs at least 3 of the 7 rules pointing to Sell (otherwise Hold, −29). The badge always shows the rule score; Gemma 4 E2B (LiteRT-LM, on the phone) adds a separate AI Score and reasoning. `RangeBandCalculator` adds a likely-range band (shared GARCH, EWMA fallback) and an unusual-move flag on the stock detail screen and watchlist cards; on daily bars the confidence's calm part uses the band's 1-day width instead of ATR. See "Signal Changes (2026-12-15)" below.
-- Charts: Vico (Compose) for sparkline and detail charts.
+- Charts: Compose Canvas, drawn by hand, for the sparklines and the detail chart (Vico is declared in Gradle but not used).
 - Notifications: AlarmManager-scheduled windows → `NotificationAlarmReceiver` (cache-only pre-notify bookkeeping, blocked/weekend skips) → `WindowRunService` / WorkManager workers → `BackgroundStooqExecutionGate` FIFO → signal evaluation → `NotificationQueueProcessor` (caps, quiet hours, active-notification blocking) → `NotificationPublisher` → Android system notifications. Series whose last candle is more than 7 days old are skipped (`NotificationWindowRunner.STALE_THRESHOLD`; there is no 10-minute data-age check), and cooldown duplicates (same ticker+tier within 24h) are suppressed.
 - Premarket: 5-sample premarket quote pipeline (bid/ask data, 10-min intervals before market open).
 - Compliance: Daily robots.txt check + request blocking (3-5s gaps, 5-timeout threshold on all Stooq endpoints, 24h blocks) plus blocked/weekend background skip policy. See `docs/CURRENT_DESIGN.md` §14.4-14.5 for the regression analysis and implemented fix.
@@ -38,10 +38,10 @@ Purpose: Architecture and workflow reference for contributors.
 - Market movers: TTL 10 minutes.
 - Overview/fundamentals: TTL 10 minutes (`StockRepository.isOverviewStale`; the owner chose to keep 10 minutes on 2026-12-16).
 
-## Test Coverage Status (as of current session)
+## Test Coverage Status (2026-12-18)
 
-- **Unit tests:** 604 tests across 80 test files, **0 failures** — run with `./gradlew testDebugUnitTest`
-- **Instrumented tests:** 18 androidTest files covering all navigable screens + Android-bound features
+- **Unit tests:** 744 tests across 84 test files, **0 failures** (12 skipped: opt-in lab exports and live tests) — run with `./gradlew testDebugUnitTest`
+- **Instrumented tests:** 74 tests in 17 androidTest files covering all navigable screens + Android-bound features (2 skipped unless the 2.6 GB model is on the device) — `./gradlew connectedDebugAndroidTest` on the `4GB_Ram` emulator started with `-memory 4096 -no-snapshot`
 - **Bug fixed:** `SettingsRepository.toAppSettings()` — `selectedChartRange` now correctly defaults to holding-period-appropriate range (was always defaulting to `ONE_DAY`)
 - **Key new test files added this session:**
   - `StockRepositoryTest` — cache hit/stale/forceRefresh, intraday vs. daily routing, accumulateIntradayData branches
@@ -619,7 +619,9 @@ From the code review of `b2877c3` (the owner's answers 1A and 2A); lab evidence 
   `RuleBasedSignalModel.compute`; `RuleBasedSignalModel.bandCloses`). Before, Weeks/Months scored 6 months of
   bars and so measured the move against an EWMA from those bars, while the chip and the lab test used GARCH on
   the full history: the reason's "N× usual" and the chip could disagree. The detail screen, watchlist cards and
-  background runs all pass the history; `evaluateAndStoreSignal` (fetch-time events) still uses the fetched bars.
+  background runs all pass the history. `SignalsRepository.evaluateAndStoreSignal` (fetch-time events) would still use
+  the fetched bars, but it never runs: every `StockRepository.getSeries` caller passes `eventType = null` (see "Review
+  fixes (2026-12-18)").
 - **No score from the wrong bars:** on Weeks/Months/Years the detail screen holds the score until the 5-year
   history has loaded or failed (`StockDetailUiState.scorePending`, "Scoring on daily bars…", testTag
   `stock_score_pending`), then scores once; before, it scored the chart's bars (e.g. 10-minute, textbook
@@ -659,7 +661,9 @@ The owner's answers 45, 74A, 77A/50B, 83C (thinking on; replaced by 104C, off) a
   83C had it on): one score took 12.9 s without thinking and 40–78 s with it on the 4 GB emulator.
 - **Download:** resumable: a `.part` file continued with an HTTP Range request; the finished file must match the pinned
   size and SHA-256 before it replaces anything. The check (size, last-modified time, hash) is remembered in the
-  SharedPreferences file `local_model_check`, so the 2.6 GB file is hashed once. Settings has "Delete AI model".
+  SharedPreferences file `local_model_check`, so the 2.6 GB file is hashed once (a file known to be wrong is not read
+  again either). Leaving onboarding or Settings stops the download and keeps the `.part` file for the next one.
+  Settings has "Delete AI model"; it waits for any AI score being generated before closing the model.
 - **Download checks (answer 98, A and B):** onboarding and Settings call `LocalModelService.checkBeforeDownload()`
   first. Too little free space stops the download with "Not enough free space: the AI model needs 3.1 GB free."
   (`getLocalModelRequiredBytes`: what is left of the file after any partial `.part` download, plus 20% of the file).
@@ -675,7 +679,9 @@ The owner's answers 45, 74A, 77A/50B, 83C (thinking on; replaced by 104C, off) a
   and its DataStore handling, the stock detail translation prompt and toast, `StockNewsItem.translatedTitle` and
   `translatedPublishedAtText`, and `StockRepository.updateOverviewNews` (it only saved translated headlines).
 - **Build:** the Play Asset Delivery pack `gemma3_1b_model` is no longer built (`settings.gradle.kts`); its folder stays
-  in git (the owner's answer 100B). To put the model on a test device without the app downloading it:
+  in git (the owner's answer 100B), and so does the `android-asset-pack` plugin alias its build file uses. The
+  `asset-delivery` library and the unused `play-services-tflite` libraries were removed on 2026-12-18 (LiteRT-LM needs
+  neither). To put the model on a test device without the app downloading it:
   `./gradlew pushAiModel -PaiModelPath=/path/to/gemma-4-E2B-it.litertlm`, or add `-PpushAiModel` to
   `connectedDebugAndroidTest` (the file defaults to the repo root, which git ignores).
 - **74A measurement (2026-12-16, `AiScoreOnDeviceMeasurementTest`):** run on a temporary copy of `4GB_Ram` (same
@@ -725,6 +731,36 @@ The owner's answers 45, 74A, 77A/50B, 83C (thinking on; replaced by 104C, off) a
   `hasProperty("pushAiModel")`, which was always true (Gradle exposes the task of that name as a project property), so
   every device run tried to push the model; it now checks `providers.gradleProperty("pushAiModel")`, so only
   `-PpushAiModel` adds the push (the old `-x pushLocalTranslationModel` workaround is not needed).
+
+## Review fixes (2026-12-18)
+
+From the review of the whole branch (`b2877c3`..`c2447f3`); the owner's answers: all A except 7B (keep
+`LocalModelService`'s test-only methods) and 17B (commit and push once all tests and lint pass).
+- **AI score kept across chart switches (1A):** `StockDetailViewModel` ties the AI score to the bars it scored
+  (`AiSignalKey`: ticker, scored window, last bar, bar count), not to the chart range. On Weeks/Months/Years every chart
+  range scores the same daily window, so a chart switch or a refresh with no new bar used to replace the AI score with
+  the bare rule score and never bring it back, and an AI score finishing after a chart switch was dropped. Now the
+  score already shown is kept (`aiSignalApplied`) and a finishing one is shown if its key is still current
+  (`applyAiSignal`).
+- **No card stuck on "Scoring…" (2A):** a watchlist card painted from the caches that waits for its daily bars scores
+  its cached bars when the live pass gets nothing (both requests fail, or an unexpected error), with no request and no
+  Gemma run (`WatchlistViewModel.scoreWithoutDailyHistory`).
+- **Indicator alerts follow the run's AI switch (3A):** `NotificationWindowRunner.evaluateIndicatorAlerts` passes the
+  run's `skipAiGeneration` (no AI when the window disallows it or uses premarket data); before, the score attached to
+  an indicator alert could start Gemma in a run without AI.
+- **Model closed only when idle (4A):** `LocalModelService` takes the runtime inside `localInferenceMutex` and closes it
+  (`deleteLocalModel`, now `suspend`, and the end of a download) only while holding that lock, then `localRuntimeLock`.
+- **No second read of a known file (5A), download stops with its screen (6A):** see "Gemma 4 E2B swap" → Download.
+- **Kept (7B):** `isLocalModelAvailable`, `isLocalModelUsable`, `getLocalModelExpectedBytes`, `getLocalModelSha256` and
+  `getLocalModelIncompatibilityMessage` have no caller in the app today, only tests.
+- **Fetch-time events (10A):** `SignalsRepository.evaluateAndStoreSignal` and the `eventType` path in `StockRepository`
+  are dead code: every caller of `getSeries`/`getSeriesForPremarket` passes `eventType = null`. Left in place; if it is
+  ever used again, it must score the holding period's daily window with the band history like the other paths.
+- **Smaller fixes:** decimal points in the big-move reason and the free-space message use `Locale.US` like the
+  unusual-move chip (11A); `SharedPreferences` edits use `edit { }` (12A, lint `UseKtx`); the search trims what is typed
+  before asking Stooq (a typed Enter went out as `q=AAPL%0A`, 14A).
+- **Running the app:** on the emulator Stooq answers with its JavaScript "verify your browser" page, so live data
+  can't be checked there; the device tests use test data, and the owner checks the APK on the phone (21A).
 
 ## Owner reminders
 - **Cloud AI option (asked 2026-12-16, answer 84):** phones that can't run Gemma 4 E2B will get a cloud AI option later. Not built yet; remind the owner when the Gemma 4 E2B swap lands and at each phase review.

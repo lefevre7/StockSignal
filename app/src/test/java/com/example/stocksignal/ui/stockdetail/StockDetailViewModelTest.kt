@@ -529,6 +529,52 @@ class StockDetailViewModelTest {
         coVerify { signalsRepository.checkCachedSignal("AMD", chart, ChartRange.ONE_DAY, daily) }
     }
 
+    @Test
+    fun `switching chart range on months keeps the AI score already shown`() = runTest(mainDispatcherRule.dispatcher) {
+        val daily = dailyBars(400)
+        val aiSignal = sampleSignal(score = 10, aiScore = 42, summary = "AI")
+        coEvery { stockRepository.getDailyHistory("AMD", any()) } returns Result.Success(daily)
+        coEvery { stockRepository.getSeriesForDetail("AMD", any(), any()) } returns Result.Success(daily.takeLast(126))
+        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any(), any()) } returns aiSignal
+
+        val viewModel = createViewModel()
+        viewModel.setTicker("AMD")
+        advanceUntilIdle()
+        assertEquals(42, viewModel.uiState.value.signal?.aiScore)
+
+        viewModel.selectRange(ChartRange.ONE_YEAR)
+        advanceUntilIdle()
+        assertEquals("the same daily bars keep their AI score", 42, viewModel.uiState.value.signal?.aiScore)
+        assertEquals(AiGenerationState.COMPLETE, viewModel.uiState.value.aiGenerationState)
+
+        viewModel.refresh()
+        advanceUntilIdle()
+        assertEquals("a refresh with no new bar keeps it too", 42, viewModel.uiState.value.signal?.aiScore)
+        coVerify(exactly = 1) { signalsRepository.computeSignal(any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `an AI score that finishes after a chart switch on months is still shown`() = runTest(mainDispatcherRule.dispatcher) {
+        val daily = dailyBars(400)
+        val aiAnswer = CompletableDeferred<SignalResult?>()
+        coEvery { stockRepository.getDailyHistory("AMD", any()) } returns Result.Success(daily)
+        coEvery { stockRepository.getSeriesForDetail("AMD", any(), any()) } returns Result.Success(daily.takeLast(126))
+        coEvery { signalsRepository.computeSignal(any(), any(), any(), any(), any(), any()) } coAnswers { aiAnswer.await() }
+
+        val viewModel = createViewModel()
+        viewModel.setTicker("AMD")
+        advanceUntilIdle()
+        assertEquals(AiGenerationState.GENERATING, viewModel.uiState.value.aiGenerationState)
+
+        viewModel.selectRange(ChartRange.ONE_YEAR)
+        advanceUntilIdle()
+        aiAnswer.complete(sampleSignal(score = 10, aiScore = 42, summary = "AI"))
+        advanceUntilIdle()
+
+        assertEquals(42, viewModel.uiState.value.signal?.aiScore)
+        assertEquals(AiGenerationState.COMPLETE, viewModel.uiState.value.aiGenerationState)
+    }
+
     private fun dailyBars(count: Int): List<PriceCandle> {
         val start = LocalDateTime.of(2024, 6, 3, 0, 0)
         return (0 until count).map { i ->

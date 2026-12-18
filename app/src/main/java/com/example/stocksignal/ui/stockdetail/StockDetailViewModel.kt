@@ -59,8 +59,12 @@ class StockDetailViewModel @Inject constructor(
     private var watchlistSnapshot: List<WatchlistItemEntity> = emptyList()
     private var historyJob: Job? = null
     private var aiSignalJob: Job? = null
+    /** The bars the latest AI request is for; a result for any other key is stale and is dropped. */
     private var aiSignalKey: AiSignalKey? = null
     private var aiSignalAppliedKey: AiSignalKey? = null
+
+    /** The signal (with its AI fields) last shown for [aiSignalAppliedKey]. */
+    private var aiSignalApplied: SignalResult? = null
     private var bandJob: Job? = null
     private var dailyHistory: List<PriceCandle> = emptyList()
 
@@ -499,12 +503,25 @@ class StockDetailViewModel @Inject constructor(
             Log.e(TAG, "Failed to compute base signal for $ticker", e)
             null
         }
+        val aiKey = if (scorePending || baseSignal == null) {
+            null
+        } else {
+            AiSignalKey(
+                ticker = ticker,
+                range = scoringRange,
+                lastCandleTime = scoringSeries.last().time,
+                candleCount = scoringSeries.size
+            )
+        }
+        // On Weeks/Months/Years every chart range scores the same daily window, so a chart switch or a refresh with no
+        // new bar gives the same key: keep the AI score already shown for it instead of dropping it.
+        val alreadyApplied = aiKey != null && aiSignalAppliedKey == aiKey
         _uiState.update {
             it.copy(
                 isLoading = false,
                 errorMessage = null,
                 series = series,
-                signal = baseSignal,
+                signal = if (alreadyApplied) aiSignalApplied ?: baseSignal else baseSignal,
                 scorePending = scorePending,
                 indicators = indicators,
                 scoringRange = scoringRange
@@ -514,22 +531,16 @@ class StockDetailViewModel @Inject constructor(
             updateBand()
         }
         if (scorePending) return
-        val aiKey = AiSignalKey(
-            ticker = ticker,
-            range = scoringRange,
-            lastCandleTime = scoringSeries.last().time,
-            candleCount = scoringSeries.size
-        )
-        if (baseSignal == null) {
+        if (aiKey == null) {
             aiSignalKey = null
             return
         }
-        if (aiSignalAppliedKey == aiKey) {
-            Log.d(TAG, "AI signal already applied for $ticker/$range; skipping.")
+        if (alreadyApplied) {
+            Log.d(TAG, "AI signal already applied for $ticker/$scoringRange; keeping it.")
             return
         }
         if (aiSignalJob?.isActive == true && aiSignalKey == aiKey) {
-            Log.d(TAG, "AI signal already in progress for $ticker/$range; skipping.")
+            Log.d(TAG, "AI signal already in progress for $ticker/$scoringRange; skipping.")
             return
         }
         if (aiSignalKey != null && aiSignalKey != aiKey) {
@@ -549,24 +560,17 @@ class StockDetailViewModel @Inject constructor(
                 Log.e(TAG, "Failed to check cached signal for $ticker", e)
                 null
             }
-            
+
             if (cachedSignal != null) {
                 Log.d(TAG, "Cache hit for $ticker: immediately updating UI with aiScore=${cachedSignal.aiScore}")
-                _uiState.update { current ->
-                    if (current.ticker == ticker && current.range == range) {
-                        aiSignalAppliedKey = aiKey
-                        current.copy(signal = cachedSignal, aiGenerationState = AiGenerationState.COMPLETE)
-                    } else {
-                        current
-                    }
-                }
+                applyAiSignal(ticker, aiKey, cachedSignal)
             } else {
                 // No cache, so set state to GENERATING
                 _uiState.update { it.copy(aiGenerationState = AiGenerationState.GENERATING) }
             }
 
             // Now generate fresh AI score (will update cache and UI when complete)
-            Log.d(TAG, "Starting AI signal computation for $ticker/$range")
+            Log.d(TAG, "Starting AI signal computation for $ticker/$scoringRange")
             val aiSignal = try {
                 signalsRepository.computeSignal(ticker, scoringSeries, scoringRange, overview, bandHistory = bandHistory)
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -580,26 +584,30 @@ class StockDetailViewModel @Inject constructor(
             }
             if (aiSignal != null) {
                 Log.d(TAG, "AI signal ready for $ticker: aiScore=${aiSignal.aiScore}, aiConf=${aiSignal.aiConfidence}")
-                _uiState.update { current ->
-                    // Only apply if still viewing the same ticker and range, and not already applied from cache
-                    if (current.ticker != ticker || current.range != range) {
-                        Log.d(TAG, "Skipping AI signal update: context changed (ticker=${current.ticker}/$ticker, range=${current.range}/$range)")
-                        current.copy(aiGenerationState = AiGenerationState.IDLE)
-                    } else if (aiSignalAppliedKey == aiKey) {
-                        // Already applied from cache, but update anyway in case AI generated a fresher result
-                        Log.d(TAG, "Updating AI signal (cache was already applied) for $ticker")
-                        current.copy(signal = aiSignal, aiGenerationState = AiGenerationState.COMPLETE)
-                    } else {
-                        Log.d(TAG, "Applying AI signal to UI for $ticker")
-                        aiSignalAppliedKey = aiKey
-                        current.copy(signal = aiSignal, aiGenerationState = AiGenerationState.COMPLETE)
-                    }
+                if (!applyAiSignal(ticker, aiKey, aiSignal)) {
+                    _uiState.update { it.copy(aiGenerationState = AiGenerationState.IDLE) }
                 }
             } else {
                 Log.w(TAG, "AI signal returned null for $ticker")
                 // ERROR state already set in catch block if it was an exception
             }
         }
+    }
+
+    /**
+     * Shows [signal] (with its AI score) if it is still for the bars being shown: same ticker and the same scoring key.
+     * The key, not the chart range, decides: on Weeks/Months/Years every chart range scores the same daily bars.
+     * Returns false when the result is stale.
+     */
+    private fun applyAiSignal(ticker: String, key: AiSignalKey, signal: SignalResult): Boolean {
+        if (_uiState.value.ticker != ticker || aiSignalKey != key) {
+            Log.d(TAG, "Skipping AI signal update for $ticker: the bars on screen changed.")
+            return false
+        }
+        aiSignalAppliedKey = key
+        aiSignalApplied = signal
+        _uiState.update { it.copy(signal = signal, aiGenerationState = AiGenerationState.COMPLETE) }
+        return true
     }
 
     private fun computeIndicators(series: List<PriceCandle>): TechnicalIndicators {

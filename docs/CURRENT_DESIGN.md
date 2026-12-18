@@ -133,7 +133,7 @@ flowchart TD
 | State | StateFlow + Kotlin Flow |
 | Local DB | Room (v7, 9 entities) |
 | Settings | DataStore (Preferences) |
-| Charts | Vico (Compose) |
+| Charts | Compose Canvas, drawn by hand (Vico 2.0.0 is declared in Gradle but not used) |
 | Networking | Retrofit + OkHttp + Jsoup |
 | Background | AlarmManager + Foreground Services |
 | AI | LiteRT-LM 0.16.1 (Gemma 4 E2B, on-device) |
@@ -206,8 +206,8 @@ flowchart TD
     H --> H1{Alert enabled and not snoozed?}
     H1 -- No --> H_NEXT[Next item]
     H1 -- Yes --> H2[StockRepository.getSeries]
-    H2 --> H3[IndicatorAlertEvaluator]
-    H3 --> H4[SignalsRepository evaluateAndStoreSignal]
+    H2 --> H3[ScoringBars: daily window for Weeks/Months/Years]
+    H3 --> H4[SignalsRepository.computeSignal; indicator alerts: IndicatorAlertEvaluator]
     H4 --> H5[SignalEngine.computeSignal]
     H5 --> H6{AI scoring enabled?}
     H6 -- Yes --> H7[AiSignalScorer.score]
@@ -427,7 +427,8 @@ attached to indicator alerts use the same 5-year history (read from the 24-hour 
 fetched once only when missing or stale; a fetched 5-year daily series is used as is) and cut the window from
 it. Every caller also passes that history as the band behind the big-move rule and the confidence. Until the
 daily bars have loaded, the detail screen shows "Scoring on daily bars…" and new watchlist cards "Scoring…"
-instead of scoring other bars; if they fail to load, the chart's own bars are scored as before. The detail screen labels
+instead of scoring other bars; if they fail to load, the chart's own bars are scored as before (a watchlist card
+whose live and daily requests both fail scores its cached bars, with no request and no Gemma run). The detail screen labels
 the score with the scored window ("Signal for 6M"). The holding period still sets the default chart range
 (Weeks → 1M, Months → 6M, Years → 5Y). `breakoutWindow` is defined but the breakout rule always uses 20 bars.
 
@@ -511,7 +512,8 @@ Confidence" row and the AI reasoning text.
 | Gemma 4 E2B (Apache-2.0, Hugging Face `litert-community/gemma-4-E2B-it-litert-lm` pinned at commit `b3ca0d2f`) | `gemma-4-E2B-it.litertlm` | 2,588,147,712 bytes (~2.6 GB) | GPU when the phone has OpenCL, else CPU |
 
 `LocalModelSpec.GEMMA_4_E2B` holds the pinned URL, size and SHA-256. The limit is 4,096 tokens for prompt and
-answer together; the answer gets 512 tokens, or 1,536 when "Think before scoring" is on (default on), because the
+answer together; the answer gets 512 tokens, or 1,536 when "Think before scoring" is on (off by default since
+2026-12-17, answer 104C), because the
 thinking counts toward the answer. `LocalModelService.maxInputChars` cuts the prompt to fit what is left:
 (4,096 − answer tokens − 64) × 1.8 characters. The old Gemma 3 1B (~584 MB) and 270M files are deleted after the
 new download. Headlines are no longer translated: the prompt and the News tab use them as published.
@@ -520,6 +522,15 @@ Before downloading, onboarding and Settings check free space (too little stops t
 needs) and Wi-Fi (off Wi-Fi a "Not on Wi-Fi" question offers "Download anyway"). Settings → AI model shows where
 the model runs: "Runs on: GPU" or "Runs on: CPU (slower)", from its last start, or marked "(expected)" before the
 first one.
+
+Leaving onboarding or Settings stops a download; the `.part` file is kept and the next download resumes it with a
+Range request. Deleting the model, or replacing it after a download, waits until any AI score being generated has
+finished, because closing LiteRT-LM under a running answer could crash the app. A file whose SHA-256 is already
+known (same size and modified time) is never read again, whether it matched or not.
+
+On the stock detail screen the AI score belongs to the bars it scored (ticker, scored window, last bar, bar count),
+not to the chart range: on Weeks/Months/Years every chart range scores the same daily window, so switching the chart
+or refreshing with no new bar keeps the AI score shown, and one that finishes after a chart switch is still shown.
 
 Measured on a 4 GB emulator (CPU, 2026-12-16): a typical prompt is 4,270 characters; one AI score takes 12.9 s
 without thinking and 77.5 s with it; the app peaks at about 3.0 GB (PSS).
@@ -1119,7 +1130,7 @@ This amplification bypassed every earlier safeguard (`BatchErrorTracker`, `fetch
 | `InfoDialog` | `InfoDialog.kt` | Scrollable Material3 AlertDialog with HTML content |
 | `MetricExplanations` | `MetricExplanations.kt` | HTML-formatted explanations for 16+ metrics and tiers |
 | `ConfidenceExplanationDialog` | `ConfidenceExplanationDialog.kt` | Confidence metric breakdown dialog |
-| `ChartFrame` | `ChartFrame.kt` | Vico chart wrapper with time-range tabs |
+| `ChartFrame` | `ChartFrame.kt` | Canvas chart wrapper with time-range tabs |
 | `StockCard` | `StockCard.kt` | Styled card container with dark overlay |
 | `TagChip` | `TagChip.kt` | User-defined tag chips |
 | `CompanyExchangeText` | `CompanyExchangeText.kt` | Formatted company + exchange name |
@@ -1139,7 +1150,7 @@ This amplification bypassed every earlier safeguard (`BatchErrorTracker`, `fetch
 
 ## 16 — Test Coverage
 
-### 16.1 — Test Suite (78 files, 585 unit tests, 0 failures)
+### 16.1 — Test Suite (84 files, 744 unit tests, 0 failures, 2026-12-18)
 
 | Area | Test Files | Coverage |
 |------|-----------|----------|
@@ -1173,9 +1184,9 @@ This amplification bypassed every earlier safeguard (`BatchErrorTracker`, `fetch
 
 ### 16.3 — Testing Patterns
 
-- **Unit tests:** JUnit + Mockk (mock repositories, DAOs); 585 tests, 0 failures
+- **Unit tests:** JUnit + Mockk (mock repositories, DAOs); 744 tests, 0 failures, 12 skipped (2026-12-18)
 - **Robolectric:** For tests needing Android context (Room, DataStore, BroadcastReceiver)
-- **Instrumented (androidTest):** Real Hilt component tree via `StockSignalApplication (@HiltAndroidApp)`; 18 test files covering every navigable screen and Android-bound feature
+- **Instrumented (androidTest):** Real Hilt component tree via `StockSignalApplication (@HiltAndroidApp)`; 17 test files, 74 tests, covering every navigable screen and Android-bound feature (2 skipped without the model on the device)
 - **Live tests:** Marked with `@Ignore` or `@Tag("live")` — hit real Stooq API
 - **Test data builders:** `TestDataBuilders.kt` provides PriceCandle generators
 - **Parameterized tests:** `IndicatorCalculatorParameterizedTest` covers edge cases

@@ -8,6 +8,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import com.example.stocksignal.data.translation.LlmBackend
 import com.example.stocksignal.data.translation.LocalModelService
+import java.util.Locale
 
 /** Wording for the AI model download checks (answer 98) and Settings' "Runs on" line (answer 99). */
 object AiModelText {
@@ -18,7 +19,7 @@ object AiModelText {
 
     /** For example "Not enough free space: the AI model needs 3.1 GB free." (decimal GB, as Android shows storage). */
     fun notEnoughSpace(requiredBytes: Long): String =
-        "Not enough free space: the AI model needs %.1f GB free.".format(requiredBytes / 1_000_000_000.0)
+        "Not enough free space: the AI model needs %.1f GB free.".format(Locale.US, requiredBytes / 1_000_000_000.0)
 
     /** "GPU", "CPU (slower)", "GPU (expected)" or "CPU (expected, slower)": expected until a start has used it. */
     fun runsOn(status: LocalModelService.BackendStatus): String {

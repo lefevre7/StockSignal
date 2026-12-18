@@ -123,9 +123,6 @@ dependencies {
 
     // LiteRT-LM (local model runtime)
     implementation(libs.litertlm)
-    implementation(libs.tflite)
-    implementation(libs.tflite.gpu)
-    implementation(libs.tflite.support)
     
     // Core library desugaring for Java 8+ APIs on older Android versions
     coreLibraryDesugaring(libs.desugar.jdk.libs)

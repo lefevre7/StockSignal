@@ -466,6 +466,7 @@ class NotificationWindowRunner @Inject constructor(
                                 item = item,
                                 holdingPeriod = settings.holdingPeriod,
                                 scoring = itemScoring,
+                                skipAiGeneration = skipAiGeneration,
                                 now = now,
                                 candidates = candidates,
                                 timingTracker = timingTracker,
@@ -1265,6 +1266,8 @@ class NotificationWindowRunner @Inject constructor(
         item: WatchlistItemEntity,
         holdingPeriod: com.example.stocksignal.data.settings.HoldingPeriod,
         scoring: ScoringInput?,
+        /** The run's AI switch (no AI when the window disallows it or uses premarket data), as for the main score. */
+        skipAiGeneration: Boolean,
         now: LocalDateTime,
         candidates: MutableList<NotificationEvent>,
         timingTracker: FetchTimingTracker,
@@ -1313,10 +1316,11 @@ class NotificationWindowRunner @Inject constructor(
                         scoring.bars,
                         scoring.range,
                         overview,
+                        skipAiGeneration = skipAiGeneration,
                         bandHistory = scoring.bandHistory
                     )
                 } else {
-                    signalsRepository.computeSignal(item.symbol, series, range, overview)
+                    signalsRepository.computeSignal(item.symbol, series, range, overview, skipAiGeneration = skipAiGeneration)
                 }
                 for (alert in rangeAlerts) {
                     val evaluation = IndicatorAlertEvaluator.evaluate(alert, series, holdingPeriod) ?: continue

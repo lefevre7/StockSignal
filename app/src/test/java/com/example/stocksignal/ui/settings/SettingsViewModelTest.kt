@@ -138,7 +138,7 @@ class SettingsViewModelTest {
         every { stooqRequestBlocker.clearBlock() } just runs
 
         every { localModelService.getLocalModelFilePath() } returns "/tmp/stocksignal-missing-model.litertlm"
-        every { localModelService.deleteLocalModel() } returns true
+        coEvery { localModelService.deleteLocalModel() } returns true
         coEvery { localModelService.downloadLocalModel(any()) } answers {
             firstArg<(Int) -> Unit>().invoke(100)
             true
@@ -247,7 +247,7 @@ class SettingsViewModelTest {
         val tempFile = File.createTempFile("stocksignal-model", ".litertlm")
         try {
             every { localModelService.getLocalModelFilePath() } returns tempFile.absolutePath
-            every { localModelService.deleteLocalModel() } returns false
+            coEvery { localModelService.deleteLocalModel() } returns false
             every { localModelService.getLocalModelLabel() } returns "Gemma 4 E2B"
             coEvery { localModelService.downloadLocalModel(any()) } answers {
                 firstArg<(Int) -> Unit>().invoke(25)
@@ -366,7 +366,7 @@ class SettingsViewModelTest {
         viewModel.deleteAiModel()
         advanceUntilIdle()
         // The delete runs on Dispatchers.IO, a real thread that advanceUntilIdle doesn't wait for.
-        io.mockk.verify(timeout = 5_000) { localModelService.deleteLocalModel() }
+        io.mockk.coVerify(timeout = 5_000) { localModelService.deleteLocalModel() }
         assertNull(viewModel.uiState.value.errorMessage)
     }
 

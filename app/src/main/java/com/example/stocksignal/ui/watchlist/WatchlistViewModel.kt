@@ -194,12 +194,28 @@ class WatchlistViewModel @Inject constructor(
                         is Result.Success -> updateMarketData(symbol, emptyList(), fallback.data, ChartRange.ONE_DAY)
                         is Result.Error -> {
                             Log.e(TAG, "Fallback also failed for $symbol", fallback.exception)
+                            scoreWithoutDailyHistory(symbol)
                         }
                     }
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Unexpected error fetching market data for $symbol", e)
+            scoreWithoutDailyHistory(symbol)
+        }
+    }
+
+    /**
+     * When the live pass couldn't get any data, a card painted from the caches that still waits for its daily bars
+     * ("Scoring…") scores its cached bars instead, with no request and no Gemma run, as the stock detail screen does
+     * when its daily history fails. Otherwise the card would wait until the next successful refresh.
+     */
+    private suspend fun scoreWithoutDailyHistory(symbol: String) {
+        val pending = marketData.value[symbol]?.takeIf { it.scorePending } ?: return
+        try {
+            updateMarketData(symbol, pending.series, emptyList(), ChartRange.ONE_DAY, cacheOnly = true)
+        } catch (e: Exception) {
+            Log.e(TAG, "Unexpected error scoring cached data for $symbol", e)
         }
     }
 
