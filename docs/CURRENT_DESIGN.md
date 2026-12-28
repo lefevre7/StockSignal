@@ -36,7 +36,7 @@ StockSignal is an Android app that:
 
 - Lets users **search stocks** (via Stooq.com) and add them to a **watchlist**.
 - Shows a rich **Stock Detail** view with interactive charts (1D–5Y time ranges).
-- Computes a five-level **signal** (Strong Buy → Strong Sell) with numeric score, confidence, and plain-language explanations using a **rule-based technical indicator engine + optional on-device AI enrichment** (Gemma 4 E2B on LiteRT-LM).
+- Computes a five-level **signal** (Strong Buy → Strong Sell) with numeric score, confidence, and plain-language explanations using a **rule-based technical indicator engine + optional on-device AI enrichment** (Gemma 4 E2B, Bonsai 2 4B or Bonsai 2 2B on LiteRT-LM; the app recommends one for the phone).
 - Sends **local notifications** for (A) signals related to the user's watchlist and (B) market movers (largest increasers/decreasers) even if not watched.
 - All computation and notification generation happens **locally** — no backend server.
 - Informational only — does not execute trades.
@@ -136,7 +136,7 @@ flowchart TD
 | Charts | Compose Canvas, drawn by hand (Vico 2.0.0 is declared in Gradle but not used) |
 | Networking | Retrofit + OkHttp + Jsoup |
 | Background | AlarmManager + Foreground Services |
-| AI | LiteRT-LM 0.16.1 (Gemma 4 E2B, on-device) |
+| AI | LiteRT-LM, our build of main a1aec81f (`litertlm/`); Gemma 4 E2B, Bonsai 2 4B or Bonsai 2 2B, on-device |
 | Concurrency | Kotlin Coroutines |
 
 ---
@@ -476,7 +476,7 @@ flowchart TD
 
     LITE & FULL --> PROMPT[Build prompt: what the numbers mean, holding period, indicators, rule readings without the rule score, overview, candles; reasons before score]
 
-    PROMPT --> LLM[Gemma 4 E2B LiteRT-LM temp 0.0 topK 20 topP 0.9 timeout 5 min; 4096 tokens in all, answer 512 or 1536 with thinking]
+    PROMPT --> LLM[On-device model: Gemma 4 E2B, Bonsai 2 4B or 2B on our LiteRT-LM; temp 0.0 topK 20 topP 0.9 timeout 5 min; 4096 tokens in all, answer 512 or 1536 with thinking]
 
     LLM --> PARSE{Parse JSON response?}
     PARSE -- Success --> STORE[Store in AI cache]
@@ -506,27 +506,54 @@ Confidence" row and the AI reasoning text.
 }
 ```
 
-**Model (since 2026-12-16):**
-| Model | File | Size | Backend |
-|-------|------|------|---------|
-| Gemma 4 E2B (Apache-2.0, Hugging Face `litert-community/gemma-4-E2B-it-litert-lm` pinned at commit `b3ca0d2f`) | `gemma-4-E2B-it.litertlm` | 2,588,147,712 bytes (~2.6 GB) | GPU when the phone has OpenCL, else CPU |
+**Models (since 2026-12-28, answers 50A–65A):** one of three, and only one on the phone at a time (59A).
+| Model | File | Download | Peak memory on a Galaxy S21 FE (GPU / CPU) | Correct on our tests | Hosted at |
+|-------|------|----------|------------------------------------------|----------------------|-----------|
+| Gemma 4 E2B (Google, Apache-2.0) | `gemma-4-E2B-it.litertlm` | 2,588,147,712 bytes (2.6 GB) | 1.86 GB / about 3.0 GB (CPU measured on the 4 GB emulator) | 93% | Hugging Face `litert-community/gemma-4-E2B-it-litert-lm` @ `b3ca0d2f` |
+| Bonsai 2 4B (Prism ML, Apache-2.0) | `bonsai2-4b-int2-cpu-4k.litertlm` | 1,151,270,624 bytes (1.2 GB) | 2.04 GB / 1.92 GB | 90% | this repo's `ai_models/` (Git LFS) @ `48103da` |
+| Bonsai 2 2B (Prism ML, Apache-2.0) | `bonsai2-2b-int2-cpu-4k.litertlm` | 519,426,592 bytes (519 MB) | 1.14 GB / 1.19 GB | 83% (71% with thinking) | same |
 
-`LocalModelSpec.GEMMA_4_E2B` holds the pinned URL, size and SHA-256. The limit is 4,096 tokens for prompt and
-answer together; the answer gets 512 tokens, or 1,536 when "Think before scoring" is on (off by default since
-2026-12-17, answer 104C), because the
-thinking counts toward the answer. `LocalModelService.maxInputChars` cuts the prompt to fit what is left:
-(4,096 − answer tokens − 64) × 1.8 characters. The old Gemma 3 1B (~584 MB) and 270M files are deleted after the
-new download. Headlines are no longer translated: the prompt and the News tab use them as published.
+"Correct on our tests" is the share of 114 checks on gemma-lab's 30 app-shaped prompts, thinking off. Speeds on the
+S21 FE's GPU (reading the prompt / writing the answer, tokens a second): Gemma 410 / 19.5, Bonsai 4B 86 / 9.4,
+Bonsai 2B 225 / 10.3; about 14 s, 38 s and 26 s for one AI score. The Bonsai files are Prism ML's ternary weights
+copied exactly into 2-bit LiteRT-LM files (gemma-lab/bonsai2); they need our LiteRT-LM build (`:litertlm`, see
+`litertlm/VENDORED.md`), which runs all three. `LocalModelSpec.ALL` pins each file's URL, size and SHA-256, YNNPACK
+(on for all three) and the measured figures; `LocalModelCatalog` is the list the app offers.
+
+- **Recommendation (54A, 55A, 64):** `AiModelAdvisor` picks by tier, then lets the memory free right now step it down.
+  Tiers: a working GPU and 6 GB or more (5 GiB as Android reports it) → Gemma on the GPU; no working GPU and 8 GB or
+  more (7 GiB) → Gemma on the CPU; no working GPU and 6–8 GB → Bonsai 2 4B; less than 6 GB → Bonsai 2 2B. Then the
+  pick must fit in the memory free right now plus 15% of the total (what closing background apps usually frees);
+  otherwise the most accurate smaller model that fits is recommended, and if none fits the 2B with "close some apps".
+  Settings re-checks it every time it comes back into view; onboarding offers the recommended model.
+- **GPU or CPU (54A, 65A):** after a download the app runs a speed test (`LocalModelService.runSpeedTest`: LiteRT-LM's
+  benchmark, 256 prompt tokens and 32 answer tokens, on the GPU and then the CPU, sampling the app's memory) and uses
+  the faster backend that works. The CPU test is skipped when the GPU worked and the model's CPU run wouldn't fit in
+  free memory. No manual switch; "Runs on" shows the result, and "Test speed again" reruns it. A GPU start that crashes
+  the app still marks the model CPU-only.
+- **Each model's note (57A):** download size, memory while running and time per stock (this phone's speed test for the
+  model on the phone, the S21 FE's figures for the others), "% correct on our tests", Prism ML's attribution for Bonsai,
+  and under Bonsai 2 2B that thinking lowers its accuracy (61A).
+- **Answers (60A):** the reader takes the first complete JSON object (Bonsai 2 2B sometimes writes its answer, a stray
+  `</think>`, then the answer again) and adds a missing comma before a key on a new line (Bonsai's most common slip);
+  anything else still gets the one retry.
+
+The limit is 4,096 tokens for prompt and answer together; the answer gets 512 tokens, or 1,536 when "Think before
+scoring" is on (off by default since 2026-12-17, answer 104C), because the thinking counts toward the answer.
+`LocalModelService.maxInputChars` cuts the prompt to fit what is left: (4,096 − answer tokens − 64) × 1.8 characters.
+The old Gemma 3 1B (~584 MB) and 270M files are deleted after any new download. Headlines are no longer translated:
+the prompt and the News tab use them as published.
 
 Before downloading, onboarding and Settings check free space (too little stops the download and says how many GB it
-needs) and Wi-Fi (off Wi-Fi a "Not on Wi-Fi" question offers "Download anyway"). Settings → AI model shows where
-the model runs: "Runs on: GPU" or "Runs on: CPU (slower)", from its last start, or marked "(expected)" before the
-first one.
+needs) and Wi-Fi (off Wi-Fi a "Not on Wi-Fi" question names the model and its size and offers "Download anyway").
+Settings → AI model shows where the model runs: "Runs on: GPU", "Runs on: CPU (slower)" or "CPU (faster than the GPU
+on this phone)", from its last start or the speed test, or marked "(expected)" before the first one.
 
 Leaving onboarding or Settings stops a download; the `.part` file is kept and the next download resumes it with a
-Range request. Deleting the model, or replacing it after a download, waits until any AI score being generated has
-finished, because closing LiteRT-LM under a running answer could crash the app. A file whose SHA-256 is already
-known (same size and modified time) is never read again, whether it matched or not.
+Range request. A download of another model deletes the model on the phone only after the new file has passed its
+size and SHA-256 check. Deleting the model, or replacing it, waits until any AI score being generated has finished,
+because closing LiteRT-LM under a running answer could crash the app. A file whose SHA-256 is already known (same
+size and modified time) is never read again, whether it matched or not.
 
 On the stock detail screen the AI score belongs to the bars it scored (ticker, scored window, last bar, bar count),
 not to the chart range: on Weeks/Months/Years every chart range scores the same daily window, so switching the chart
@@ -1200,7 +1227,7 @@ This amplification bypassed every earlier safeguard (`BatchErrorTracker`, `fetch
 | Area | Initial Design | Current Implementation |
 |------|---------------|----------------------|
 | **Background Scheduling** | WorkManager for periodic background fetches | **AlarmManager + `WindowRunService` + WorkManager workers**, with receiver-side cache-only pre-notify bookkeeping and a dedicated background Stooq FIFO |
-| **AI Scoring** | Not in initial spec | **Gemma 4 E2B local LLM** (thinking setting, off by default) with prompt engineering, 10-min cache, memory-aware prompt sizing |
+| **AI Scoring** | Not in initial spec | **On-device model, the user's choice of Gemma 4 E2B, Bonsai 2 4B or Bonsai 2 2B** (recommended per phone, speed-tested on GPU and CPU; thinking setting, off by default) with prompt engineering, 10-min cache, memory-aware prompt sizing |
 | **Onboarding** | Permission + disclaimers | **LLM download flow** (about 2.6 GB, Wi-Fi) + holding period selection |
 | **Signal Model** | Unspecified algorithm | **7-rule model** (only fired rules count; MACD and Bollinger flipped on daily bars since 2026-12-15) + **likely-range band** and **unusual-move flag** on the detail screen (flag also on watchlist cards); Gemma's AI score shown separately, no longer replacing the badge |
 | **Holding Period** | Not in initial spec | **Adaptive indicator windows** (HOURS→YEARS) affecting all technical analysis |
@@ -1294,8 +1321,10 @@ Based on comparison with the initial design document:
 | `AiSignalScorer` | ai | LLM prompt building, caching, response parsing |
 | `SettingsRepository` | settings | DataStore preferences for all user settings |
 | `LocalModelService` | translation (package name kept) | On-device model lifecycle: pinned download with resume, size and SHA-256 check, GPU/CPU start, generation |
-| `LocalModelSpec` | translation | The pinned model (Gemma 4 E2B): file, URL, size, SHA-256, token limit |
-| `LiteRtLlmRuntime` | translation | LiteRT-LM 0.16.1 runtime wrapper (thinking switch, answer budget) |
+| `LocalModelSpec` | translation | The three models the app offers (Gemma 4 E2B, Bonsai 2 4B, Bonsai 2 2B): file, URL, size, SHA-256, token limit, YNNPACK, measured figures |
+| `AiModelAdvisor` | translation | Which model to recommend for this phone right now: tiers by memory and GPU, stepped down by free memory |
+| `AiModelsState` / `AiModelCard` | ui.settings | Settings' AI model card: the models with their notes, the recommendation, the speed test |
+| `LiteRtLlmRuntime` | translation | LiteRT-LM runtime wrapper (our build in `:litertlm`; thinking switch, answer budget, YNNPACK, speed-test benchmark) |
 | `StooqApi` | stooq/network | Retrofit interface for all Stooq endpoints |
 | `StooqRepository` | stooq/repository | Daily + intraday data fetching with CSV parsing |
 | `StooqSearchRepository` | stooq/repository | Search with campaign ID caching |

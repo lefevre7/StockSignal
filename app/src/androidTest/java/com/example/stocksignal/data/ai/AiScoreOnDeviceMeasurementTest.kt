@@ -8,6 +8,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.example.stocksignal.core.ExternalExecutionGate
 import com.example.stocksignal.data.settings.HoldingPeriod
 import com.example.stocksignal.data.translation.LiteRtLlmRuntimeFactory
+import com.example.stocksignal.data.translation.LocalModelCatalog
 import com.example.stocksignal.data.translation.LocalModelService
 import com.example.stocksignal.data.translation.LocalModelSpec
 import com.example.stocksignal.domain.model.ChartRange
@@ -24,7 +25,8 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * The owner's check 74A: how big the AI score's prompt is, how long Gemma 4 E2B takes to score one stock with
+ * The owner's check 74A (and 62A for every model): how big the AI score's prompt is, how long the model on the device
+ * (Gemma 4 E2B, Bonsai 2 4B or Bonsai 2 2B) takes to score one stock with
  * thinking off and on, and (sampled from the computer over adb while this runs) how much memory the app uses.
  * Logs lines tagged "AiScoreMeasure"; it measures and doesn't judge, so only a missing model skips it.
  * Needs the model on the device (`./gradlew pushAiModel -PaiModelPath=...`).
@@ -36,9 +38,11 @@ class AiScoreOnDeviceMeasurementTest {
     fun measuresPromptSizeAndScoringTime() {
         runBlocking {
             val context = ApplicationProvider.getApplicationContext<Context>()
-            val spec = LocalModelSpec.GEMMA_4_E2B
-            val service = LocalModelService(context, LiteRtLlmRuntimeFactory(), ExternalExecutionGate(), spec)
-            assumeTrue("Gemma 4 E2B is not on this device.", service.isLocalModelUsable())
+            val service = LocalModelService(
+                context, LiteRtLlmRuntimeFactory(), ExternalExecutionGate(), LocalModelCatalog(LocalModelSpec.ALL)
+            )
+            assumeTrue("No AI model is on this device.", service.getActiveModel() != null && service.isLocalModelUsable())
+            log("model=${service.getLocalModelLabel()}")
             val scorer = AiSignalScorer(service, context)
             val candles = dailyCandles(120)
             val overview = overviewWithHeadlines("MEAS")
@@ -64,6 +68,7 @@ class AiScoreOnDeviceMeasurementTest {
             started = SystemClock.elapsedRealtime()
             val thought = scorer.score("MEAT", candles, ChartRange.SIX_MONTH, HoldingPeriod.MONTHS, signal, overviewWithHeadlines("MEAT"), enableThinking = true)
             log("thinking=on ms=${SystemClock.elapsedRealtime() - started} score=${thought?.score} confidence=${thought?.confidence} summaryChars=${thought?.summary?.length}")
+            service.releaseRuntime()
 
             assertTrue(prompt.isNotBlank())
         }

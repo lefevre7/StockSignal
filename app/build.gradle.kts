@@ -122,7 +122,7 @@ dependencies {
     implementation(libs.jsoup)
 
     // LiteRT-LM (local model runtime)
-    implementation(libs.litertlm)
+    implementation(project(":litertlm"))
     
     // Core library desugaring for Java 8+ APIs on older Android versions
     coreLibraryDesugaring(libs.desugar.jdk.libs)
@@ -262,12 +262,13 @@ tasks.named("check") {
     dependsOn(mergedDebugCoverageVerification)
 }
 
-// On-device AI model for instrumented tests. Gemma 4 E2B is 2.6 GB, so it is pushed only when asked:
-//   ./gradlew pushAiModel -PaiModelPath=/path/to/gemma-4-E2B-it.litertlm
-// or add -PpushAiModel to connectedDebugAndroidTest (the file defaults to the repo root, which git ignores).
-// Otherwise the app downloads it itself (pinned size and SHA-256, LocalModelSpec.GEMMA_4_E2B).
-val aiModelFileName = "gemma-4-E2B-it.litertlm"
-val aiModelFile = (findProperty("aiModelPath") as String?)?.let { file(it) } ?: rootProject.file(aiModelFileName)
+// On-device AI model for instrumented tests. The models are 0.5–2.6 GB, so one is pushed only when asked:
+//   ./gradlew pushAiModel -PaiModelPath=/path/to/gemma-4-E2B-it.litertlm   (or a Bonsai file from ai_models/)
+// or add -PpushAiModel to connectedDebugAndroidTest (the file defaults to Gemma's in the repo root, which git ignores).
+// The file keeps its name, so the app finds it as that model (LocalModelSpec.ALL); push one model at a time, as the app
+// keeps one (other models' files left on the device would also count). Otherwise the app downloads it itself.
+val aiModelFile = (findProperty("aiModelPath") as String?)?.let { file(it) } ?: rootProject.file("gemma-4-E2B-it.litertlm")
+val aiModelFileName = aiModelFile.name
 val aiModelDevicePath = "files/llm/$aiModelFileName"
 val aiModelTempPath = "/data/local/tmp/$aiModelFileName"
 val appPackageName = "com.example.stocksignal"
@@ -304,7 +305,7 @@ fun execForOutput(vararg args: String): Pair<Int, String> {
 
 tasks.register("pushAiModel") {
     group = "verification"
-    description = "Pushes the Gemma 4 E2B model into the app's files for instrumented tests (opt-in)."
+    description = "Pushes an AI model (Gemma 4 E2B or a Bonsai file) into the app's files for instrumented tests (opt-in)."
     dependsOn("installDebug")
     doLast {
         if (!aiModelFile.exists()) {

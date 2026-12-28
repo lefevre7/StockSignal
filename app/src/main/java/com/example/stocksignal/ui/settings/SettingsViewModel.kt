@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -50,8 +51,11 @@ class SettingsViewModel @Inject constructor(
     private val _modelDownloadProgress = MutableStateFlow<Int?>(null)
     private val _isDownloadingModel = MutableStateFlow(false)
     private val _stooqBlockedMessage = MutableStateFlow<String?>(null)
-    private val _askMobileDataForModel = MutableStateFlow(false)
+    /** The model whose download waits for "Download anyway" off Wi-Fi (answer 98), or null. */
+    private val _mobileDataModelId = MutableStateFlow<String?>(null)
     private val _modelRunsOn = MutableStateFlow<String?>(null)
+    private val _aiModels = MutableStateFlow(AiModelsState())
+    private val _downloadingModelId = MutableStateFlow<String?>(null)
 
     val uiState: StateFlow<SettingsUiState> = combine(
         settingsRepository.settingsFlow,
@@ -60,8 +64,10 @@ class SettingsViewModel @Inject constructor(
         _modelDownloadProgress,
         _isDownloadingModel,
         _stooqBlockedMessage,
-        _askMobileDataForModel,
-        _modelRunsOn
+        _mobileDataModelId,
+        _modelRunsOn,
+        _aiModels,
+        _downloadingModelId
     ) { flows: Array<Any?> ->
         val settings = flows[0] as AppSettings
         val error = flows[1] as String?
@@ -77,8 +83,13 @@ class SettingsViewModel @Inject constructor(
             modelDownloadProgress = downloadProgress,
             isDownloadingModel = isDownloading,
             stooqBlockedMessage = stooqBlocked,
-            askMobileDataForModel = flows[6] as Boolean,
-            modelRunsOn = flows[7] as String?
+            askMobileDataForModel = flows[6] != null,
+            mobileDataMessage = (flows[6] as String?)
+                ?.let { id -> localModelService.getModels().firstOrNull { it.id == id } }
+                ?.let { AiModelText.mobileDataMessage(it) },
+            modelRunsOn = flows[7] as String?,
+            aiModels = flows[8] as AiModelsState,
+            downloadingModelId = flows[9] as String?
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SettingsUiState(settings = defaultSettings()))
 
@@ -88,7 +99,38 @@ class SettingsViewModel @Inject constructor(
         }
         viewModelScope.launch {
             refreshModelRunsOn()
+            refreshAiModels()
         }
+        viewModelScope.launch {
+            // A speed test changes the card and where the model runs (answers 54A, 65A).
+            localModelService.speedTestState.drop(1).collect {
+                refreshAiModels()
+                refreshModelRunsOn()
+            }
+        }
+    }
+
+    /**
+     * Settings' AI model card (answers 50A, 54A, 57A, 64): the models, the recommendation for this phone right now and
+     * the speed test. Reads memory, files and preferences, so off the main thread.
+     */
+    fun refreshAiModels() {
+        viewModelScope.launch {
+            _aiModels.value = withContext(Dispatchers.IO) {
+                AiModelsState.build(
+                    models = localModelService.getModels(),
+                    active = localModelService.getActiveModel(),
+                    recommendation = localModelService.recommendModel(),
+                    speedTest = localModelService.getSpeedTestResult(),
+                    speedTestState = localModelService.speedTestState.value
+                )
+            }
+        }
+    }
+
+    /** Times the model on the phone on the GPU and the CPU again (answer 65A: the faster one is used). */
+    fun runSpeedTest() {
+        localModelService.startSpeedTest()
     }
 
     /** Settings' "Runs on" line (answer 99); file and preference reads, so off the main thread. */
@@ -288,6 +330,7 @@ class SettingsViewModel @Inject constructor(
                 Log.i(TAG, "AI model deleted.")
             }
             refreshModelRunsOn()
+            refreshAiModels()
         }
     }
 
@@ -578,62 +621,48 @@ class SettingsViewModel @Inject constructor(
         )
     }
 
-    fun getModelInfo(): Pair<String, String> {
-        val path = localModelService.getLocalModelFilePath()
-        val file = java.io.File(path)
-        val exists = file.exists()
-        val size = if (exists) {
-            val bytes = file.length()
-            "%.1f MB".format(bytes / (1024.0 * 1024.0))
-        } else {
-            "Not downloaded"
-        }
-        return Pair(localModelService.getLocalModelLabel(), size)
-    }
-
-    fun isModelDownloaded(): Boolean {
-        val path = localModelService.getLocalModelFilePath()
-        return java.io.File(path).exists()
-    }
-
-    fun downloadModel() = startModelDownload(allowMobileData = false)
+    /** Downloads the model [modelId] (answer 50A); once it is checked, the model on the phone goes (59A). */
+    fun downloadModel(modelId: String) = startModelDownload(modelId, allowMobileData = false)
 
     /** The user chose "Download anyway" off Wi-Fi (answer 98). */
     fun downloadModelOnMobileData() {
-        _askMobileDataForModel.value = false
-        startModelDownload(allowMobileData = true)
+        val modelId = _mobileDataModelId.value ?: return
+        _mobileDataModelId.value = null
+        startModelDownload(modelId, allowMobileData = true)
     }
 
     fun cancelMobileDataDownload() {
-        _askMobileDataForModel.value = false
+        _mobileDataModelId.value = null
     }
 
-    private fun startModelDownload(allowMobileData: Boolean) {
+    private fun startModelDownload(modelId: String, allowMobileData: Boolean) {
+        val spec = localModelService.getModels().firstOrNull { it.id == modelId } ?: return
         viewModelScope.launch {
             try {
-                when (localModelService.checkBeforeDownload()) {
+                when (localModelService.checkBeforeDownload(spec)) {
                     DownloadCheck.NOT_ENOUGH_SPACE -> {
-                        _errorMessage.value = AiModelText.notEnoughSpace(localModelService.getLocalModelRequiredBytes())
+                        _errorMessage.value = AiModelText.notEnoughSpace(localModelService.getLocalModelRequiredBytes(spec))
                         return@launch
                     }
                     DownloadCheck.NOT_ON_WIFI -> if (!allowMobileData) {
-                        _askMobileDataForModel.value = true
+                        _mobileDataModelId.value = spec.id
                         return@launch
                     }
                     DownloadCheck.READY -> Unit
                 }
+                _downloadingModelId.value = spec.id
                 _isDownloadingModel.value = true
                 _modelDownloadProgress.value = 0
-                val success = localModelService.downloadLocalModel { progress ->
+                val success = localModelService.downloadLocalModel(spec) { progress ->
                     _modelDownloadProgress.value = progress
                 }
-                
+                _modelDownloadProgress.value = null
                 if (success) {
-                    showToast("Model downloaded successfully")
-                    _modelDownloadProgress.value = null
+                    showToast("${spec.label} downloaded")
+                    // Answer 54A, second step: time it on the GPU and the CPU now that it is on the phone.
+                    localModelService.startSpeedTest()
                 } else {
                     _errorMessage.value = "Download failed. Please check your connection and try again."
-                    _modelDownloadProgress.value = null
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error downloading model", e)
@@ -641,6 +670,9 @@ class SettingsViewModel @Inject constructor(
                 _modelDownloadProgress.value = null
             } finally {
                 _isDownloadingModel.value = false
+                _downloadingModelId.value = null
+                refreshModelRunsOn()
+                refreshAiModels()
             }
         }
     }
@@ -659,6 +691,12 @@ data class SettingsUiState(
     val stooqBlockedMessage: String? = null,
     /** Not on Wi-Fi: Settings asks before the AI model download uses mobile data. */
     val askMobileDataForModel: Boolean = false,
+    /** What that question says: the model's name and size. */
+    val mobileDataMessage: String? = null,
     /** "GPU", "CPU (slower)", with " (expected)" before the model's first start; null until read. */
-    val modelRunsOn: String? = null
+    val modelRunsOn: String? = null,
+    /** The AI model card: the models, the recommendation and the speed test. */
+    val aiModels: AiModelsState = AiModelsState(),
+    /** The model being downloaded, whose row shows [modelDownloadProgress]. */
+    val downloadingModelId: String? = null
 )

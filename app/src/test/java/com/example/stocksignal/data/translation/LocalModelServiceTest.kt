@@ -76,8 +76,11 @@ class LocalModelServiceTest {
     private fun service(
         spec: LocalModelSpec = spec(),
         factory: LocalLlmRuntimeFactory = FakeRuntimeFactory(),
-        gpu: (() -> Boolean)? = { false }
-    ) = LocalModelService(context, factory, ExternalExecutionGate(), spec, gpu)
+        gpu: (() -> Boolean)? = { false },
+        memory: (() -> Pair<Int, Int>)? = { 5_365 to 1_677 },
+        rss: () -> Int? = { null },
+        others: List<LocalModelSpec> = emptyList()
+    ) = LocalModelService(context, factory, ExternalExecutionGate(), LocalModelCatalog(listOf(spec) + others), gpu, memory, rss)
 
     private fun writeModel(bytes: ByteArray = payload): File =
         File(modelDir.apply { mkdirs() }, "test-model.litertlm").apply { writeBytes(bytes) }
@@ -91,7 +94,36 @@ class LocalModelServiceTest {
         assertEquals(64, spec.expectedSha256.length)
         assertEquals(4096, spec.maxTokens)
         assertTrue(spec.replacedFileNames.contains("gemma3-1b-it-int4.litertlm"))
-        assertEquals(spec, LlmRuntimeModule.provideLocalModelSpec())
+        assertEquals(true, spec.enableYnnpack)
+        assertEquals(LocalModelCatalog(LocalModelSpec.ALL), LlmRuntimeModule.provideLocalModelCatalog())
+    }
+
+    @Test
+    fun `the bonsai files are pinned to the commit that added them, with their attribution`() {
+        val base = "https://media.githubusercontent.com/media/lefevre7/StockSignal/48103da11e48c9e7b0d7d5aa2326872bc00d3f70/ai_models/"
+        assertEquals(base + "bonsai2-2b-int2-cpu-4k.litertlm", LocalModelSpec.BONSAI_2_2B.url)
+        assertEquals(base + "bonsai2-4b-int2-cpu-4k.litertlm", LocalModelSpec.BONSAI_2_4B.url)
+        assertEquals(519_426_592L, LocalModelSpec.BONSAI_2_2B.expectedBytes)
+        assertEquals(1_151_270_624L, LocalModelSpec.BONSAI_2_4B.expectedBytes)
+        assertEquals("261d7ef5488820d95c13c98da15dedc62980334fb6e9afe08fa33c817cf372f4", LocalModelSpec.BONSAI_2_2B.expectedSha256)
+        assertEquals("a0fe748407853d0ca7b7f82e03c6d75c5a111279dbccdf0e51ac41524dd8b2fe", LocalModelSpec.BONSAI_2_4B.expectedSha256)
+        listOf(LocalModelSpec.BONSAI_2_2B, LocalModelSpec.BONSAI_2_4B).forEach { spec ->
+            assertEquals(true, spec.enableYnnpack)
+            assertEquals(4096, spec.maxTokens)
+            assertEquals("Created using Bonsai by Prism ML (Apache-2.0).", spec.attribution)
+        }
+        // Most accurate first; ids are stable preference values.
+        assertEquals(listOf("gemma-4-e2b", "bonsai-2-4b", "bonsai-2-2b"), LocalModelSpec.ALL.map { it.id })
+        assertEquals(listOf(93, 90, 83), LocalModelSpec.ALL.map { it.testsCorrectPercent })
+        assertEquals(71, LocalModelSpec.BONSAI_2_2B.thinkingTestsCorrectPercent)
+    }
+
+    @Test
+    fun `the catalog needs models with different ids`() {
+        assertEquals(LocalModelSpec.BONSAI_2_4B, LocalModelCatalog(LocalModelSpec.ALL).byId("bonsai-2-4b"))
+        assertNull(LocalModelCatalog(LocalModelSpec.ALL).byId(null))
+        assertTrue(runCatching { LocalModelCatalog(emptyList()) }.isFailure)
+        assertTrue(runCatching { LocalModelCatalog(listOf(LocalModelSpec.GEMMA_4_E2B, LocalModelSpec.GEMMA_4_E2B)) }.isFailure)
     }
 
     @Test
@@ -507,11 +539,333 @@ class LocalModelServiceTest {
         assertEquals(DownloadCheck.READY, service.checkBeforeDownload())
     }
 
+    private val otherPayload = "another-pretend-model-0123456789-xyz".toByteArray()
+
+    private fun otherSpec() = LocalModelSpec(
+        label = "Other model",
+        fileName = "other-model.litertlm",
+        url = server.url("/other.litertlm").toString(),
+        expectedBytes = otherPayload.size.toLong(),
+        expectedSha256 = sha256(otherPayload),
+        maxTokens = 2048,
+        id = "other",
+        enableYnnpack = true
+    )
+
+    @Test
+    fun `downloading another model checks it, then deletes the model on the phone`() = runTest {
+        writeModel()
+        val other = otherSpec()
+        val service = service(others = listOf(other))
+        assertTrue(service.isLocalModelAvailable())
+        assertEquals("test-model.litertlm", service.getActiveModel()?.fileName)
+        File(modelDir, "cache").apply { mkdirs() }.resolve("stale.bin").writeText("x")
+        server.enqueue(MockResponse().setBody(Buffer().write(otherPayload)))
+
+        assertTrue(service.downloadLocalModel(other) { })
+
+        assertEquals(other, service.getActiveModel())
+        assertFalse(File(modelDir, "test-model.litertlm").exists())
+        assertFalse(File(modelDir, "cache").exists())
+        assertTrue(service.isLocalModelAvailable())
+        assertEquals(sha256(otherPayload), service.getLocalModelSha256())
+        assertEquals("Other model", service.getLocalModelLabel())
+        assertEquals(((2048 - 512 - 64) * 1.8).toInt(), service.maxInputChars(512))
+        assertEquals(listOf(LocalModelSpec("Test model", "test-model.litertlm", spec().url, payload.size.toLong(), sha256(payload), 4096, listOf("old-model.litertlm")), other), service.getModels())
+        // Asking again for the model on the phone downloads nothing.
+        assertTrue(service.downloadLocalModel(other) { })
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `a failed download of another model keeps the model on the phone`() = runTest {
+        writeModel()
+        val other = otherSpec()
+        val service = service(others = listOf(other))
+        server.enqueue(MockResponse().setBody(Buffer().write(otherPayload.reversedArray())))
+
+        assertFalse(service.downloadLocalModel(other) { })
+
+        assertTrue(File(modelDir, "test-model.litertlm").exists())
+        assertEquals("test-model.litertlm", service.getActiveModel()?.fileName)
+        assertTrue(service.isLocalModelAvailable())
+    }
+
+    @Test
+    fun `a file of another model already there is checked and switched to without a download`() = runTest {
+        writeModel()
+        val other = otherSpec()
+        File(modelDir, other.fileName).writeBytes(otherPayload)
+        val service = service(others = listOf(other))
+
+        assertTrue(service.downloadLocalModel(other) { })
+
+        assertEquals(0, server.requestCount)
+        assertEquals(other, service.getActiveModel())
+        assertFalse(File(modelDir, "test-model.litertlm").exists())
+    }
+
+    @Test
+    fun `a partial download of another model goes when a new download starts`() = runTest {
+        val other = otherSpec()
+        File(modelDir.apply { mkdirs() }, "other-model.litertlm.part").writeBytes(otherPayload.copyOf(5))
+        server.enqueue(MockResponse().setBody(Buffer().write(payload)))
+
+        assertTrue(service(others = listOf(other)).downloadLocalModel { })
+
+        assertFalse(File(modelDir, "other-model.litertlm.part").exists())
+    }
+
+    @Test
+    fun `space and the download check are for the model asked for`() = runTest {
+        writeModel()
+        val other = otherSpec()
+        val service = service(others = listOf(other))
+        assertEquals(otherPayload.size.toLong() * 12 / 10, service.getLocalModelRequiredBytes(other))
+        val expected = LocalModelService.downloadCheck(
+            alreadyDownloaded = false,
+            enoughSpace = service.hasEnoughStorage(service.getLocalModelRequiredBytes(other)),
+            onWifi = service.isOnWifi()
+        )
+        assertEquals(expected, service.checkBeforeDownload(other))
+        assertEquals(DownloadCheck.READY, service.checkBeforeDownload())
+    }
+
+    @Test
+    fun `a check saved before models had ids still counts for its model`() = runTest {
+        val file = writeModel()
+        val modified = file.lastModified()
+        val prefs = context.getSharedPreferences("local_model_check", Context.MODE_PRIVATE)
+        // What the app saved before 2026-12-28: no model id.
+        prefs.edit().putLong("size", file.length()).putLong("last_modified", modified)
+            .putString("sha256", sha256(payload)).putBoolean("valid", true).commit()
+        // Different bytes, same size and time: only the remembered check can say yes.
+        file.writeBytes(payload.reversedArray())
+        file.setLastModified(modified)
+        assertTrue(service(others = listOf(otherSpec())).isLocalModelAvailable())
+
+        // A check without an id holding another model's hash doesn't count: the file is read again, and it is wrong.
+        prefs.edit().putString("sha256", "0".repeat(64)).commit()
+        assertFalse(service().isLocalModelAvailable())
+    }
+
+    @Test
+    fun `delete removes every model and the speed test`() = runTest {
+        writeModel()
+        val other = otherSpec()
+        File(modelDir, other.fileName).writeBytes(otherPayload)
+        File(modelDir, "other-model.litertlm.gpu-crashed").writeText("")
+        val service = service(others = listOf(other), gpu = { true })
+        assertTrue(service.runSpeedTest() != null)
+
+        assertTrue(service.deleteLocalModel())
+
+        assertFalse(File(modelDir, "test-model.litertlm").exists())
+        assertFalse(File(modelDir, other.fileName).exists())
+        assertFalse(File(modelDir, "other-model.litertlm.gpu-crashed").exists())
+        assertNull(service.getActiveModel())
+        assertNull(service.getSpeedTestResult())
+    }
+
+    @Test
+    fun `speed test times the gpu and the cpu, uses the faster one and remembers it`() = runTest {
+        writeModel()
+        // GPU: 1,430 / 200 + 200 / 10 = 27.2 s a stock; CPU: 1,430 / 400 + 200 / 30 = 10.2 s.
+        val factory = FakeRuntimeFactory(
+            speeds = mapOf(
+                LlmBackend.GPU to LlmBenchmark(10.0, 200.0, 10.0),
+                LlmBackend.CPU to LlmBenchmark(2.0, 400.0, 30.0)
+            )
+        )
+        var rss = 900
+        val service = service(factory = factory, gpu = { true }, rss = { rss.also { rss += 100 } })
+
+        val result = service.runSpeedTest()!!
+
+        assertEquals(listOf(LlmBackend.GPU, LlmBackend.CPU), factory.benchmarks.map { it.backend })
+        assertTrue(factory.benchmarks.all { it.maxTokens == 4096 && it.cacheDir!!.endsWith("llm/cache") })
+        assertEquals(LlmBackend.CPU, result.chosen)
+        assertEquals(200.0, result.gpu!!.prefillTokensPerSecond, 0.0)
+        assertTrue(result.gpu!!.peakMemoryMb!! >= 900)
+        assertTrue(result.cpu!!.peakMemoryMb!! > result.gpu!!.peakMemoryMb!!)
+        assertEquals(result, service.getSpeedTestResult())
+        assertEquals(BackendStatus(LlmBackend.CPU, confirmed = false, cpuFasterThanGpu = true), service.getBackendStatus())
+        assertFalse(File(modelDir, "test-model.litertlm.gpu-starting").exists())
+
+        service.generateLocalResponse("hi", 0f, 1)
+        assertEquals(LlmBackend.CPU, factory.configs.last().backend)
+        assertEquals(BackendStatus(LlmBackend.CPU, confirmed = true, cpuFasterThanGpu = true), service.getBackendStatus())
+    }
+
+    @Test
+    fun `speed test keeps the gpu when it is faster`() = runTest {
+        writeModel()
+        val factory = FakeRuntimeFactory()
+        val service = service(factory = factory, gpu = { true })
+
+        assertEquals(LlmBackend.GPU, service.runSpeedTest()!!.chosen)
+        assertNull(service.getSpeedTestResult()!!.gpu!!.peakMemoryMb) // memory not readable in this test
+
+        service.generateLocalResponse("hi", 0f, 1)
+        assertEquals(LlmBackend.GPU, factory.configs.last().backend)
+    }
+
+    @Test
+    fun `speed test skips the cpu when the model would not fit in free memory`() = runTest {
+        writeModel()
+        val big = spec().copy(reference = ModelMeasurements(cpu = BackendMeasurement(null, null, 3_000, "a phone")))
+        val factory = FakeRuntimeFactory()
+        // 1,000 MB free plus 15% of 5,365 MB = 1,804 MB, less than the 3,000 MB the CPU run needs.
+        val service = service(spec = big, factory = factory, gpu = { true }, memory = { 5_365 to 1_000 })
+
+        val result = service.runSpeedTest()!!
+
+        assertEquals(listOf(LlmBackend.GPU), factory.benchmarks.map { it.backend })
+        assertNull(result.cpu)
+        assertEquals("it needs about 2.9 GB, more than is free right now", result.cpuNote)
+        assertEquals(LlmBackend.GPU, result.chosen)
+    }
+
+    @Test
+    fun `speed test falls back to the cpu when the gpu fails`() = runTest {
+        writeModel()
+        val factory = FakeRuntimeFactory(failOn = setOf(LlmBackend.GPU))
+
+        val result = service(factory = factory, gpu = { true }).runSpeedTest()!!
+
+        assertNull(result.gpu)
+        assertEquals("it didn't start", result.gpuNote)
+        assertEquals(LlmBackend.CPU, result.chosen)
+        assertFalse(File(modelDir, "test-model.litertlm.gpu-starting").exists())
+    }
+
+    @Test
+    fun `speed test where nothing starts marks the model unusable`() = runTest {
+        writeModel()
+        val factory = FakeRuntimeFactory(failOn = setOf(LlmBackend.GPU, LlmBackend.CPU))
+        val service = service(factory = factory, gpu = { true })
+
+        val result = service.runSpeedTest()!!
+
+        assertNull(result.chosen)
+        assertEquals("it didn't start", result.cpuNote)
+        assertTrue(service.isLocalModelIncompatible())
+    }
+
+    @Test
+    fun `speed test needs a checked model, and a blocked gpu says why`() = runTest {
+        assertNull(service().runSpeedTest())
+        writeModel("short".toByteArray())
+        assertNull(service().runSpeedTest())
+        writeModel()
+
+        val result = service(gpu = { false }).runSpeedTest()!!
+
+        assertEquals("GPU not offered", result.gpuNote)
+        assertEquals(LlmBackend.CPU, result.chosen)
+        assertEquals(BackendStatus(LlmBackend.CPU, confirmed = false), service(gpu = { false }).getBackendStatus())
+    }
+
+    @Test
+    fun `startSpeedTest runs in the background and reports the result`() = runTest {
+        writeModel()
+        val service = service(gpu = { true })
+        assertEquals(LocalModelService.SpeedTestState.Idle, service.speedTestState.value)
+
+        service.startSpeedTest()
+        service.startSpeedTest() // a second call while running changes nothing
+        val deadline = System.currentTimeMillis() + 5_000
+        while (service.speedTestState.value !is LocalModelService.SpeedTestState.Done && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
+
+        val done = service.speedTestState.value as LocalModelService.SpeedTestState.Done
+        assertEquals(LlmBackend.GPU, done.result.chosen)
+        assertTrue(service.deleteLocalModel())
+        assertEquals(LocalModelService.SpeedTestState.Idle, service.speedTestState.value)
+    }
+
+    @Test
+    fun `startSpeedTest without a model ends idle`() {
+        val service = service()
+        service.startSpeedTest()
+        val deadline = System.currentTimeMillis() + 5_000
+        while (service.speedTestState.value is LocalModelService.SpeedTestState.Running && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
+        assertEquals(LocalModelService.SpeedTestState.Idle, service.speedTestState.value)
+    }
+
+    @Test
+    fun `releasing the runtime frees the model until the next answer`() = runTest {
+        writeModel()
+        val factory = FakeRuntimeFactory()
+        val service = service(factory = factory)
+        service.generateLocalResponse("hi", 0f, 1)
+
+        service.releaseRuntime()
+
+        assertTrue(factory.runtimes.single().closed)
+        assertEquals("ok", service.generateLocalResponse("again", 0f, 1))
+        assertEquals(2, factory.runtimes.size)
+    }
+
+    @Test
+    fun `the runtime gets the model's YNNPACK setting`() = runTest {
+        writeModel()
+        val factory = FakeRuntimeFactory()
+        service(spec = spec().copy(enableYnnpack = true), factory = factory).generateLocalResponse("hi", 0f, 1)
+        assertEquals(true, factory.configs.single().enableYnnpack)
+    }
+
+    @Test
+    fun `device state and the recommendation come from the phone's memory and gpu`() {
+        assertEquals(DeviceState(5_365, 1_677, null), service(gpu = { true }).readDeviceState())
+        assertEquals(LocalModelSpec.GEMMA_4_E2B, service(gpu = { true }).recommendModel().spec)
+        assertEquals("GPU not offered", service(gpu = { false }).readDeviceState().gpuBlockedReason)
+        // Without the test's numbers it asks Android (Robolectric answers) and doesn't throw.
+        service(memory = null).readDeviceState()
+    }
+
+    @Test
+    fun `speeds are saved and read back`() {
+        val speed = LocalModelService.BackendSpeed(224.8, 10.29, 1_140)
+        assertEquals(speed, LocalModelService.BackendSpeed.decode(speed.encode()))
+        // As measured on the emulator: every digit comes back, even on a phone set to a comma language.
+        val measured = LocalModelService.BackendSpeed(131.48683636564243, 32.77023430708313, 1_678)
+        val saved = java.util.Locale.getDefault()
+        try {
+            java.util.Locale.setDefault(java.util.Locale.GERMANY)
+            assertEquals(measured, LocalModelService.BackendSpeed.decode(measured.encode()))
+        } finally {
+            java.util.Locale.setDefault(saved)
+        }
+        assertEquals(LocalModelService.BackendSpeed(22.8, 6.7, null), LocalModelService.BackendSpeed.decode("22.800,6.700,-1"))
+        assertNull(LocalModelService.BackendSpeed.decode("garbage"))
+        assertNull(LocalModelService.BackendSpeed.decode("x,1,3"))
+        assertNull(LocalModelService.BackendSpeed.decode("1,x,3"))
+        assertNull(LocalModelService.BackendSpeed.decode("1,2,x"))
+        assertEquals(Double.MAX_VALUE, LocalModelService.BackendSpeed(0.0, 0.0, null).secondsPerStock(), 0.0)
+        assertEquals("1.8", LocalModelService.gigabytes(1_860))
+    }
+
+    @Test
+    fun `resident memory is read where proc exists`() {
+        val mb = readResidentMemoryMb()
+        // Robolectric on a Mac has no /proc; on Linux it does. Either way it doesn't throw.
+        assertTrue(mb == null || mb > 0)
+    }
+
     private fun sha256(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
     private class FakeRuntimeFactory(
         private val answer: String = "ok",
+        /** What the speed test measures on each backend. */
+        private val speeds: Map<LlmBackend, LlmBenchmark> = mapOf(
+            LlmBackend.GPU to LlmBenchmark(10.0, 200.0, 10.0),
+            LlmBackend.CPU to LlmBenchmark(2.0, 20.0, 6.0)
+        ),
         private val failOn: Set<LlmBackend> = emptySet(),
         private val generateError: Exception? = null,
         private val onCreate: () -> Unit = {},
@@ -528,6 +882,15 @@ class LocalModelServiceTest {
             onCreate()
             if (config.backend in failOn) throw IllegalStateException("LiteRT init failed on ${config.backend}")
             return FakeRuntime(answer, generateError, release, generating).also { runtimes += it }
+        }
+
+        val benchmarks = mutableListOf<LocalLlmRuntimeConfig>()
+
+        override fun benchmark(config: LocalLlmRuntimeConfig, prefillTokens: Int, decodeTokens: Int): LlmBenchmark {
+            benchmarks += config
+            onCreate()
+            if (config.backend in failOn) throw IllegalStateException("LiteRT init failed on ${config.backend}")
+            return speeds.getValue(config.backend)
         }
     }
 

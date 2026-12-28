@@ -16,6 +16,10 @@ import com.example.stocksignal.data.translation.LlmBackend
 import com.example.stocksignal.data.translation.LocalModelService
 import com.example.stocksignal.data.translation.LocalModelService.BackendStatus
 import com.example.stocksignal.data.translation.LocalModelService.DownloadCheck
+import com.example.stocksignal.data.translation.LocalModelService.SpeedTestState
+import com.example.stocksignal.data.translation.AiModelAdvisor
+import com.example.stocksignal.data.translation.DeviceState
+import com.example.stocksignal.data.translation.LocalModelSpec
 import com.example.stocksignal.domain.model.ChartRange
 import com.example.stocksignal.notifications.NotificationDiagnosticsRepository
 import com.example.stocksignal.notifications.NotificationScheduler
@@ -139,13 +143,23 @@ class SettingsViewModelTest {
 
         every { localModelService.getLocalModelFilePath() } returns "/tmp/stocksignal-missing-model.litertlm"
         coEvery { localModelService.deleteLocalModel() } returns true
-        coEvery { localModelService.downloadLocalModel(any()) } answers {
-            firstArg<(Int) -> Unit>().invoke(100)
+        coEvery { localModelService.downloadLocalModel(any(), any()) } answers {
+            secondArg<(Int) -> Unit>().invoke(100)
             true
         }
-        coEvery { localModelService.checkBeforeDownload() } returns DownloadCheck.READY
+        coEvery { localModelService.checkBeforeDownload(any()) } returns DownloadCheck.READY
         every { localModelService.getBackendStatus() } returns BackendStatus(LlmBackend.GPU, confirmed = false)
+        every { localModelService.getModels() } returns LocalModelSpec.ALL
+        every { localModelService.getActiveModel() } returns null
+        every { localModelService.recommendModel() } returns AiModelAdvisor.recommend(s21Fe)
+        every { localModelService.getSpeedTestResult() } returns null
+        every { localModelService.speedTestState } returns speedTestState
+        every { localModelService.startSpeedTest() } just runs
     }
+
+    /** The owner's Galaxy S21 FE as its results reported it: 5,365 MB, 1,677 MB free, a GPU that works. */
+    private val s21Fe = DeviceState(totalMemoryMb = 5_365, availableMemoryMb = 1_677, gpuBlockedReason = null)
+    private val speedTestState = MutableStateFlow<SpeedTestState>(SpeedTestState.Idle)
 
     @After
     fun tearDown() {
@@ -243,41 +257,90 @@ class SettingsViewModelTest {
     }
 
     @Test
-    fun `model helpers and download flows reflect filesystem and failures`() = runTest(mainDispatcherRule.dispatcher) {
-        val tempFile = File.createTempFile("stocksignal-model", ".litertlm")
-        try {
-            every { localModelService.getLocalModelFilePath() } returns tempFile.absolutePath
-            coEvery { localModelService.deleteLocalModel() } returns false
-            every { localModelService.getLocalModelLabel() } returns "Gemma 4 E2B"
-            coEvery { localModelService.downloadLocalModel(any()) } answers {
-                firstArg<(Int) -> Unit>().invoke(25)
-                firstArg<(Int) -> Unit>().invoke(100)
-                true
-            }
-            val viewModel = createViewModel()
-            startUiStateCollection(viewModel)
-            advanceUntilIdle()
-
-            assertTrue(viewModel.isModelDownloaded())
-            assertEquals("Gemma 4 E2B", viewModel.getModelInfo().first)
-            assertTrue(viewModel.getModelInfo().second.endsWith("MB"))
-
-            viewModel.downloadModel()
-            advanceUntilIdle()
-            assertEquals("Model downloaded successfully", viewModel.uiState.value.toastMessage)
-            assertFalse(viewModel.uiState.value.isDownloadingModel)
-            assertNull(viewModel.uiState.value.modelDownloadProgress)
-
-            viewModel.deleteAiModel()
-            advanceUntilIdle()
-            waitUntil { viewModel.uiState.value.errorMessage != null }
-            assertEquals(
-                "Failed to delete the AI model.",
-                viewModel.uiState.value.errorMessage
-            )
-        } finally {
-            tempFile.delete()
+    fun `downloading a model shows progress, starts the speed test and reports a failed delete`() = runTest(mainDispatcherRule.dispatcher) {
+        coEvery { localModelService.deleteLocalModel() } returns false
+        val progress = mutableListOf<Int?>()
+        coEvery { localModelService.downloadLocalModel(LocalModelSpec.BONSAI_2_2B, any()) } answers {
+            secondArg<(Int) -> Unit>().invoke(25)
+            secondArg<(Int) -> Unit>().invoke(100)
+            true
         }
+        val viewModel = createViewModel()
+        startUiStateCollection(viewModel)
+        advanceUntilIdle()
+
+        viewModel.downloadModel("not-a-model")
+        advanceUntilIdle()
+        coVerify(exactly = 0) { localModelService.downloadLocalModel(any(), any()) }
+
+        viewModel.downloadModel(LocalModelSpec.BONSAI_2_2B.id)
+        advanceUntilIdle()
+        assertEquals("Bonsai 2 2B downloaded", viewModel.uiState.value.toastMessage)
+        assertFalse(viewModel.uiState.value.isDownloadingModel)
+        assertNull(viewModel.uiState.value.modelDownloadProgress)
+        assertNull(viewModel.uiState.value.downloadingModelId)
+        coVerify { localModelService.checkBeforeDownload(LocalModelSpec.BONSAI_2_2B) }
+        io.mockk.verify(exactly = 1) { localModelService.startSpeedTest() }
+
+        viewModel.deleteAiModel()
+        advanceUntilIdle()
+        waitUntil { viewModel.uiState.value.errorMessage != null }
+        assertEquals(
+            "Failed to delete the AI model.",
+            viewModel.uiState.value.errorMessage
+        )
+    }
+
+    @Test
+    fun `a failed or broken download says so and starts no speed test`() = runTest(mainDispatcherRule.dispatcher) {
+        coEvery { localModelService.downloadLocalModel(any(), any()) } returns false
+        val viewModel = createViewModel()
+        startUiStateCollection(viewModel)
+        advanceUntilIdle()
+
+        viewModel.downloadModel(LocalModelSpec.GEMMA_4_E2B.id)
+        advanceUntilIdle()
+        assertEquals("Download failed. Please check your connection and try again.", viewModel.uiState.value.errorMessage)
+
+        coEvery { localModelService.downloadLocalModel(any(), any()) } throws IllegalStateException("network down")
+        viewModel.downloadModel(LocalModelSpec.GEMMA_4_E2B.id)
+        advanceUntilIdle()
+        assertEquals("Download failed: network down", viewModel.uiState.value.errorMessage)
+        io.mockk.verify(exactly = 0) { localModelService.startSpeedTest() }
+    }
+
+    @Test
+    fun `the ai model card shows the models, the recommendation and the speed test`() = runTest(mainDispatcherRule.dispatcher) {
+        every { localModelService.getActiveModel() } returns LocalModelSpec.GEMMA_4_E2B
+        val tested = LocalModelService.SpeedTestResult(
+            modelId = LocalModelSpec.GEMMA_4_E2B.id,
+            gpu = LocalModelService.BackendSpeed(409.8, 19.5, 1_860),
+            cpu = null,
+            chosen = LlmBackend.GPU,
+            gpuNote = null,
+            cpuNote = "it needs about 2.9 GB, more than is free right now"
+        )
+        every { localModelService.getSpeedTestResult() } returns tested
+        val viewModel = createViewModel()
+        startUiStateCollection(viewModel)
+        advanceUntilIdle()
+        // Built on Dispatchers.IO, a real thread that advanceUntilIdle doesn't wait for.
+        waitUntil(timeoutMillis = 5_000) { viewModel.uiState.value.aiModels.rows.isNotEmpty() }
+
+        val card = viewModel.uiState.value.aiModels
+        assertEquals(listOf("gemma-4-e2b", "bonsai-2-4b", "bonsai-2-2b"), card.rows.map { it.id })
+        assertTrue(card.hasModel)
+        assertEquals("Recommended for this phone right now: Gemma 4 E2B on the GPU", card.recommendationTitle)
+        assertTrue(card.rows.first().onPhone && card.rows.first().recommended)
+        assertTrue(card.speedTest!!.startsWith("Speed test on this phone: GPU 410 / 19.5 tokens a second"))
+
+        // A speed test starting changes the card.
+        speedTestState.value = SpeedTestState.Running
+        waitUntil(timeoutMillis = 5_000) { viewModel.uiState.value.aiModels.speedTestRunning }
+        assertEquals("Testing speed on this phone…", viewModel.uiState.value.aiModels.speedTest)
+
+        viewModel.runSpeedTest()
+        io.mockk.verify(exactly = 1) { localModelService.startSpeedTest() }
     }
 
     @Test
@@ -301,44 +364,49 @@ class SettingsViewModelTest {
 
     @Test
     fun `off wi-fi the download asks first, then runs or stops`() = runTest(mainDispatcherRule.dispatcher) {
-        coEvery { localModelService.checkBeforeDownload() } returns DownloadCheck.NOT_ON_WIFI
+        coEvery { localModelService.checkBeforeDownload(any()) } returns DownloadCheck.NOT_ON_WIFI
         val viewModel = createViewModel()
         startUiStateCollection(viewModel)
         advanceUntilIdle()
 
-        viewModel.downloadModel()
+        viewModel.downloadModelOnMobileData() // nothing waiting: nothing happens
+        viewModel.downloadModel(LocalModelSpec.BONSAI_2_2B.id)
         advanceUntilIdle()
         assertTrue(viewModel.uiState.value.askMobileDataForModel)
-        coVerify(exactly = 0) { localModelService.downloadLocalModel(any()) }
+        assertEquals(
+            "Bonsai 2 2B is a 519 MB download. On mobile data it can use a lot of your data plan.",
+            viewModel.uiState.value.mobileDataMessage
+        )
+        coVerify(exactly = 0) { localModelService.downloadLocalModel(any(), any()) }
 
         viewModel.cancelMobileDataDownload()
         advanceUntilIdle()
         assertFalse(viewModel.uiState.value.askMobileDataForModel)
-        coVerify(exactly = 0) { localModelService.downloadLocalModel(any()) }
+        coVerify(exactly = 0) { localModelService.downloadLocalModel(any(), any()) }
 
-        viewModel.downloadModel()
+        viewModel.downloadModel(LocalModelSpec.BONSAI_2_2B.id)
         advanceUntilIdle()
         viewModel.downloadModelOnMobileData()
         advanceUntilIdle()
         assertFalse(viewModel.uiState.value.askMobileDataForModel)
-        assertEquals("Model downloaded successfully", viewModel.uiState.value.toastMessage)
-        coVerify(exactly = 1) { localModelService.downloadLocalModel(any()) }
+        assertEquals("Bonsai 2 2B downloaded", viewModel.uiState.value.toastMessage)
+        coVerify(exactly = 1) { localModelService.downloadLocalModel(LocalModelSpec.BONSAI_2_2B, any()) }
     }
 
     @Test
     fun `too little free space stops the download with the space it needs`() = runTest(mainDispatcherRule.dispatcher) {
-        coEvery { localModelService.checkBeforeDownload() } returns DownloadCheck.NOT_ENOUGH_SPACE
-        every { localModelService.getLocalModelRequiredBytes() } returns 3_105_777_254L
+        coEvery { localModelService.checkBeforeDownload(any()) } returns DownloadCheck.NOT_ENOUGH_SPACE
+        every { localModelService.getLocalModelRequiredBytes(any()) } returns 3_105_777_254L
         val viewModel = createViewModel()
         startUiStateCollection(viewModel)
         advanceUntilIdle()
 
-        viewModel.downloadModel()
+        viewModel.downloadModel(LocalModelSpec.GEMMA_4_E2B.id)
         advanceUntilIdle()
 
         assertEquals("Not enough free space: the AI model needs 3.1 GB free.", viewModel.uiState.value.errorMessage)
         assertFalse(viewModel.uiState.value.isDownloadingModel)
-        coVerify(exactly = 0) { localModelService.downloadLocalModel(any()) }
+        coVerify(exactly = 0) { localModelService.downloadLocalModel(any(), any()) }
     }
 
     @Test

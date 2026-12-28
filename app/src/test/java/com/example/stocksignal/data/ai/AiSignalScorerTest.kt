@@ -305,6 +305,97 @@ class AiSignalScorerTest {
         )
     }
 
+    @Test
+    fun `score reads the first answer when the model writes it twice around a stray think tag`() = runTest {
+        // Bonsai 2 2B did this in 10 of 30 app prompts (answer 60A): answer, </think>, the answer again.
+        val localModelService = mockk<LocalModelService>()
+        val scorer = AiSignalScorer(localModelService, createMockContext())
+        val raw = validJson() + "\n</think>\n" + validJson().replace("\"score\":72", "\"score\":10")
+        coEvery { localModelService.generateLocalResponse(any(), any(), any(), any(), any(), any()) } returns raw
+
+        val result = scorer.score(
+            ticker = "AI_TWICE_TEST",
+            candles = sampleCandles(LocalDateTime.of(2024, 1, 8, 9, 30), 30),
+            range = ChartRange.ONE_DAY,
+            holdingPeriod = HoldingPeriod.DAYS,
+            ruleSignal = sampleRuleSignal(LocalDateTime.of(2024, 1, 8, 10, 0)),
+            overview = sampleOverview()
+        )
+
+        assertEquals(72, result!!.score)
+        coVerify(exactly = 1) { localModelService.generateLocalResponse(any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `score mends the missing comma before score without a retry`() = runTest {
+        // Bonsai 2 2B's most common slip: 111 of 123 retried answers in the forecast lab's §18.
+        val localModelService = mockk<LocalModelService>()
+        val scorer = AiSignalScorer(localModelService, createMockContext())
+        val raw = """
+            {
+              "reasons": [
+                {"title": "RSI Overbought", "detail": "RSI is at 82.74."},
+                {"title": "MACD", "detail": "MACD is above its signal."}
+              ],
+              "summary": "Overbought after a run-up."
+              "score": -25,
+              "confidence": 60
+            }
+        """.trimIndent()
+        coEvery { localModelService.generateLocalResponse(any(), any(), any(), any(), any(), any()) } returns raw
+
+        val result = scorer.score(
+            ticker = "AI_COMMA_TEST",
+            candles = sampleCandles(LocalDateTime.of(2024, 1, 9, 9, 30), 30),
+            range = ChartRange.ONE_DAY,
+            holdingPeriod = HoldingPeriod.DAYS,
+            ruleSignal = sampleRuleSignal(LocalDateTime.of(2024, 1, 9, 10, 0)),
+            overview = sampleOverview()
+        )
+
+        assertEquals(-25, result!!.score)
+        assertEquals(60, result.confidence)
+        coVerify(exactly = 1) { localModelService.generateLocalResponse(any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `answers the comma can't mend still go to the retry`() = runTest {
+        val localModelService = mockk<LocalModelService>()
+        val scorer = AiSignalScorer(localModelService, createMockContext())
+        val broken = "{\"reasons\": [{\"title\": \"A\", \"detail\": \"B\"}]]\n  \"summary\": \"x\",\n  \"score\": 5}"
+        coEvery {
+            localModelService.generateLocalResponse(any(), any(), any(), any(), any(), any())
+        } returnsMany listOf(broken, validJson())
+
+        val result = scorer.score(
+            ticker = "AI_BRACKET_TEST",
+            candles = sampleCandles(LocalDateTime.of(2024, 1, 10, 9, 30), 30),
+            range = ChartRange.ONE_DAY,
+            holdingPeriod = HoldingPeriod.DAYS,
+            ruleSignal = sampleRuleSignal(LocalDateTime.of(2024, 1, 10, 10, 0)),
+            overview = sampleOverview()
+        )
+
+        assertEquals(72, result!!.score)
+        coVerify(exactly = 2) { localModelService.generateLocalResponse(any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun `the first object skips braces in text, and an unclosed one falls back to the last brace`() {
+        val scorer = AiSignalScorer(mockk(), createMockContext())
+        assertEquals(
+            "{\"summary\": \"a {b} \\\"c\\\" }\", \"score\": 1}",
+            scorer.normalizeRawJson("Sure: {\"summary\": \"a {b} \\\"c\\\" }\", \"score\": 1} and {\"score\": 2}")
+        )
+        assertEquals("{\"score\": 1, \"x\": {}", scorer.normalizeRawJson("{\"score\": 1, \"x\": {}"))
+        assertEquals("{\"q\": \"curly\"}", scorer.normalizeRawJson("```json\n{“q”: “curly”}\n```"))
+        assertEquals(null, scorer.normalizeRawJson("no json here"))
+        assertEquals(null, scorer.normalizeRawJson("} {"))
+        assertEquals("\"a\",\n \"score\": 1", scorer.mendMissingCommas("\"a\"\n \"score\": 1"))
+        assertEquals("[1],\n\"reasons\":", scorer.mendMissingCommas("[1]\n\"reasons\":"))
+        assertEquals("\"a\",\n \"score\": 1", scorer.mendMissingCommas("\"a\",\n \"score\": 1"))
+    }
+
     private fun validJson(): String {
         return """
             {"score":72,"confidence":64,"summary":"Momentum is positive. Volatility is moderate. News tone is constructive.","reasons":[{"title":"Momentum","detail":"Price trended higher."},{"title":"Volatility","detail":"ATR is stable."},{"title":"News","detail":"Headlines skew positive."}]}

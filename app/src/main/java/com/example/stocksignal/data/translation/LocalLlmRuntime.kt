@@ -7,10 +7,15 @@ import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.ExperimentalApi
+import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.MessageCallback
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.SpeculativeDecodingConfig
+import com.google.ai.edge.litertlm.SpeculativeDecodingMode
 import com.google.ai.edge.litertlm.ThinkingConfig
+import com.google.ai.edge.litertlm.benchmark
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import kotlinx.coroutines.sync.Mutex
@@ -28,7 +33,16 @@ data class LocalLlmRuntimeConfig(
     val modelPath: String,
     val backend: LlmBackend,
     val maxTokens: Int,
-    val cacheDir: String? = null
+    val cacheDir: String? = null,
+    /** [LocalModelSpec.enableYnnpack]: true for Bonsai's 2-bit files, null for LiteRT-LM's default. */
+    val enableYnnpack: Boolean? = null
+)
+
+/** One run of LiteRT-LM's benchmark: a fixed prompt length read and a fixed answer length written. */
+data class LlmBenchmark(
+    val initSeconds: Double,
+    val prefillTokensPerSecond: Double,
+    val decodeTokensPerSecond: Double
 )
 
 /**
@@ -50,14 +64,52 @@ interface LocalLlmRuntime {
 
 interface LocalLlmRuntimeFactory {
     fun create(config: LocalLlmRuntimeConfig): LocalLlmRuntime
+
+    /** Loads the model on [LocalLlmRuntimeConfig.backend], reads [prefillTokens] and writes [decodeTokens]: the speed test. */
+    fun benchmark(config: LocalLlmRuntimeConfig, prefillTokens: Int, decodeTokens: Int): LlmBenchmark
 }
 
+/**
+ * LiteRT-LM from the vendored `:litertlm` module (our build, arm64 only). A phone it can't load on (an x86 device, or
+ * one with 16 KB memory pages: the library is aligned for 4 KB) gets an exception naming LiteRT, so
+ * [LocalModelService] marks the model unusable there instead of the app crashing.
+ */
 class LiteRtLlmRuntimeFactory @Inject constructor() : LocalLlmRuntimeFactory {
-    override fun create(config: LocalLlmRuntimeConfig): LocalLlmRuntime {
-        return LiteRtLlmRuntime(config)
+    override fun create(config: LocalLlmRuntimeConfig): LocalLlmRuntime = loading { LiteRtLlmRuntime(config) }
+
+    @OptIn(ExperimentalApi::class)
+    override fun benchmark(config: LocalLlmRuntimeConfig, prefillTokens: Int, decodeTokens: Int): LlmBenchmark = loading {
+        ExperimentalFlags.enableYnnpack = config.enableYnnpack
+        val info = benchmark(
+            modelPath = config.modelPath,
+            backend = config.backend.toLiteRt(),
+            prefillTokens = prefillTokens,
+            decodeTokens = decodeTokens,
+            cacheDir = config.cacheDir,
+            maxNumTokens = config.maxTokens,
+            // LiteRT-LM refuses speculative decoding with fixed benchmark sizes.
+            speculativeDecodingConfig = SpeculativeDecodingConfig(SpeculativeDecodingMode.OFF)
+        )
+        LlmBenchmark(
+            initSeconds = info.initTimeInSecond,
+            prefillTokensPerSecond = info.lastPrefillTokensPerSecond,
+            decodeTokensPerSecond = info.lastDecodeTokensPerSecond
+        )
+    }
+
+    private fun <T> loading(block: () -> T): T = try {
+        block()
+    } catch (e: LinkageError) {
+        throw IllegalStateException("LiteRT-LM couldn't load on this device: ${e.message}", e)
     }
 }
 
+private fun LlmBackend.toLiteRt(): Backend = when (this) {
+    LlmBackend.CPU -> Backend.CPU()
+    LlmBackend.GPU -> Backend.GPU()
+}
+
+@OptIn(ExperimentalApi::class)
 private class LiteRtLlmRuntime(
     private val config: LocalLlmRuntimeConfig
 ) : LocalLlmRuntime {
@@ -68,16 +120,17 @@ private class LiteRtLlmRuntime(
     init {
         Log.i(
             TAG,
-            "Initializing LiteRT-LM engine (backend=${config.backend}, maxTokens=${config.maxTokens})."
+            "Initializing LiteRT-LM engine (backend=${config.backend}, maxTokens=${config.maxTokens}, " +
+                "ynnpack=${config.enableYnnpack})."
         )
+        ExperimentalFlags.enableYnnpack = config.enableYnnpack
         val engineConfig = EngineConfig(
             modelPath = config.modelPath,
-            backend = when (config.backend) {
-                LlmBackend.CPU -> Backend.CPU()
-                LlmBackend.GPU -> Backend.GPU()
-            },
+            backend = config.backend.toLiteRt(),
             maxNumTokens = config.maxTokens,
-            cacheDir = config.cacheDir
+            cacheDir = config.cacheDir,
+            // As measured: Gemma 4 E2B's drafter (multi-token prediction) stays off, so answers match the tests.
+            speculativeDecodingConfig = SpeculativeDecodingConfig(SpeculativeDecodingMode.OFF)
         )
         engine = Engine(engineConfig)
         engine.initialize()

@@ -21,7 +21,7 @@ Purpose: Architecture and workflow reference for contributors.
 - DI: Hilt modules provide repositories, DAOs, and network clients.
 - Data: Room (v7, 9 entities) caches for market data + DataStore for settings + DataStore for diagnostics.
 - Networking: Retrofit Stooq API + HTML/CSV/JS parsers + OkHttp interceptor chain (rate limiting, blocking, browser spoofing).
-- Signals: 7-rule scoring engine (IndicatorCalculator → RuleBasedSignalModel → SignalEngine); MACD and Bollinger count the other way on daily bars. A Sell or Strong Sell needs at least 3 of the 7 rules pointing to Sell (otherwise Hold, −29). The badge always shows the rule score; Gemma 4 E2B (LiteRT-LM, on the phone) adds a separate AI Score and reasoning. `RangeBandCalculator` adds a likely-range band (shared GARCH, EWMA fallback) and an unusual-move flag on the stock detail screen and watchlist cards; on daily bars the confidence's calm part uses the band's 1-day width instead of ATR. See "Signal Changes (2026-12-15)" below.
+- Signals: 7-rule scoring engine (IndicatorCalculator → RuleBasedSignalModel → SignalEngine); MACD and Bollinger count the other way on daily bars. A Sell or Strong Sell needs at least 3 of the 7 rules pointing to Sell (otherwise Hold, −29). The badge always shows the rule score; an on-device model (Gemma 4 E2B, Bonsai 2 4B or Bonsai 2 2B, the user's choice; LiteRT-LM) adds a separate AI Score and reasoning. See "AI model choice (2026-12-28)" below. `RangeBandCalculator` adds a likely-range band (shared GARCH, EWMA fallback) and an unusual-move flag on the stock detail screen and watchlist cards; on daily bars the confidence's calm part uses the band's 1-day width instead of ATR. See "Signal Changes (2026-12-15)" below.
 - Charts: Compose Canvas, drawn by hand, for the sparklines and the detail chart (Vico is declared in Gradle but not used).
 - Notifications: AlarmManager-scheduled windows → `NotificationAlarmReceiver` (cache-only pre-notify bookkeeping, blocked/weekend skips) → `WindowRunService` / WorkManager workers → `BackgroundStooqExecutionGate` FIFO → signal evaluation → `NotificationQueueProcessor` (caps, quiet hours, active-notification blocking) → `NotificationPublisher` → Android system notifications. Series whose last candle is more than 7 days old are skipped (`NotificationWindowRunner.STALE_THRESHOLD`; there is no 10-minute data-age check), and cooldown duplicates (same ticker+tier within 24h) are suppressed.
 - Premarket: 5-sample premarket quote pipeline (bid/ask data, 10-min intervals before market open).
@@ -649,7 +649,7 @@ The owner's answers 45, 74A, 77A/50B, 83C (thinking on; replaced by 104C, off) a
   pinned at commit `b3ca0d2f`, SHA-256 checked. It replaces Gemma 3 1B (`gemma3-1b-it-int4.litertlm`, 584 MB) and the
   270M model; their files and the runtime's cache are deleted after the new download.
 - **Runtime:** LiteRT-LM 0.16.1 (the newest release built with Kotlin 2.2; 0.17 and later need Kotlin 2.4 metadata) and
-  kotlinx-coroutines 1.9.0. GPU unless the device looks like an emulator, has no OpenCL, or an earlier GPU start
+  kotlinx-coroutines 1.9.0. Replaced on 2026-12-28 by our own build in `:litertlm` (see "AI model choice (2026-12-28)"). GPU unless the device looks like an emulator, has no OpenCL, or an earlier GPU start
   crashed the app (a `<file>.gpu-starting` mark left behind becomes `<file>.gpu-crashed`); a GPU start that throws falls
   back to the CPU. The manifest asks for `libOpenCL.so` and `libvndksupport.so` with `required="false"`.
 - **Token budget:** 4,096 tokens for prompt plus answer (`LocalModelSpec.maxTokens`, answer 45). The answer gets 512
@@ -762,7 +762,81 @@ From the review of the whole branch (`b2877c3`..`c2447f3`); the owner's answers:
 - **Running the app:** on the emulator Stooq answers with its JavaScript "verify your browser" page, so live data
   can't be checked there; the device tests use test data, and the owner checks the APK on the phone (21A).
 
+## AI model choice (2026-12-28)
+
+The owner's answers 50A–65A (2026-12-28): StockSignal offers three on-device models for the AI score, recommends one for
+the phone right now, and picks GPU or CPU by timing both. Bonsai's case is smaller phones, not better picks: in the
+forecast lab its AI score did no better than Gemma's (lab §18, 2026-12-26: Bonsai 2 2B's Buys +0.89% over 63 days
+[−0.78, +2.50], Gemma's +0.42%; its Sells went the wrong way).
+- **Models** (`LocalModelSpec.ALL`, most accurate first; `LocalModelCatalog` from `LlmRuntimeModule`):
+  | Model | File | Download | Peak memory, S21 FE (GPU / CPU) | Correct on our tests | Hosted |
+  |---|---|---|---|---|---|
+  | Gemma 4 E2B | `gemma-4-E2B-it.litertlm` | 2.6 GB | 1.86 GB / ~3.0 GB (CPU on the 4 GB emulator) | 93% | Hugging Face @ `b3ca0d2f` |
+  | Bonsai 2 4B (Prism ML) | `bonsai2-4b-int2-cpu-4k.litertlm` | 1.2 GB | 2.04 GB / 1.92 GB | 90% | `ai_models/` (Git LFS) @ `48103da` |
+  | Bonsai 2 2B (Prism ML) | `bonsai2-2b-int2-cpu-4k.litertlm` | 519 MB | 1.14 GB / 1.19 GB | 83% (71% thinking) | `ai_models/` @ `48103da` |
+  "Correct on our tests" = share of 114 checks on gemma-lab's 30 app-shaped prompts, thinking off. The Bonsai files are
+  Prism ML's ternary weights copied exactly into 2-bit `.litertlm` files (gemma-lab/bonsai2; `ai_models/README.md`).
+  They are downloaded from the commit that added them (52B: Git LFS; GitHub Free gives 10 GiB of LFS downloads a
+  month, about 19 of the 2B or 8 of the 4B).
+- **Runtime (51A):** `:litertlm` vendors LiteRT-LM main `a1aec81f` (Kotlin API copied unchanged) and our Bazel build of
+  `liblitertlm_jni.so` with YNNPACK and LiteRT's 2-bit GPU support, from Bonsai Bench 0.1.4; Google's releases can't run
+  the 2-bit files fast. arm64 only (the x86 library is gone, APK 140.0 → 129.5 MB) and aligned for 4 KB pages, not 16 KB
+  (lint `Aligned16KB`); a phone that can't load it gets "not usable on this device", no crash. `litertlm/VENDORED.md` has
+  the details and how to switch back. YNNPACK is on for all three (`LocalModelSpec.enableYnnpack`): Bonsai needs it to
+  be fast, and without it Gemma took XNNPACK's path, which died with SIGILL on the emulator (an M4 Mac's emulator reports
+  SVE2 that the Mac can't run; YNNPACK on is also how Gemma was measured on the owner's phone). Gemma's drafter
+  (speculative decoding) stays off, as measured.
+- **One model at a time (59A):** `LocalModelService.downloadLocalModel(spec, …)` checks the new file (size, SHA-256), then
+  deletes the other models' files, marks, partial downloads and the runtime cache (`activate`). The model on the phone
+  is remembered (`local_model_check`: `active_model`; the remembered hash names its model in `model_id`); installs from
+  before have no ids and are recognised by their file (and the pinned hash).
+- **Recommendation (54A first step, 55A, 64):** `AiModelAdvisor.recommend(DeviceState)`. Tiers: working GPU and ≥ 5 GiB
+  reported (a 6 GB phone) → Gemma on the GPU; no GPU and ≥ 7 GiB (8 GB) → Gemma on the CPU; no GPU and 5–7 GiB → Bonsai
+  2 4B; under 5 GiB → Bonsai 2 2B. Then the pick must fit in free memory now + 15% of the total (`memoryBudgetMb`),
+  else the most accurate smaller model that fits (`Fit.STEPPED_DOWN`), else the 2B anyway (`Fit.TOO_LITTLE_FREE`). The
+  owner's S21 FE (5,365 MB, 1,677 MB free) gets Gemma on the GPU. Settings re-checks on every resume; onboarding
+  downloads the recommended model. Wording: `AiModelText.recommendationTitle/Reason`.
+- **Speed test (54A second step, 65A, no GPU/CPU control):** after a download (Settings and onboarding) and on "Test speed
+  again", `LocalModelService.runSpeedTest()` runs LiteRT-LM's `benchmark` (256 prompt / 32 answer tokens) on the GPU (if
+  usable; crash marks as for answers) then the CPU, sampling `/proc/self/status` VmRSS, and keeps the faster backend
+  (`speed_choice`); the CPU is skipped when the GPU worked and the model's CPU peak doesn't fit `memoryBudgetMb`.
+  `startSpeedTest()` runs it in the service's own scope; `speedTestState` follows it. "Runs on" reads
+  "CPU (faster than the GPU on this phone)" when the test chose the CPU.
+- **Settings card (57A):** `ui/settings/AiModelCard.kt` (built by `AiModelsState.build`): intro ("bigger is usually smarter
+  but needs more memory; Gemma is the exception on a GPU"), the recommendation and why, each model's note (download,
+  memory, time per stock, % correct; this phone's speed test for the model on it), Prism ML's attribution, the 2B's
+  thinking warning (61A), Download / "Download and switch" with a confirm, progress, "Runs on", the speed test line,
+  "Think before scoring", "Delete AI model". testTags: `settings_ai_recommendation`, `settings_ai_model_<id>`,
+  `settings_ai_download_<id>`, `settings_ai_download_confirm`, `settings_ai_speed_test`, `settings_ai_speed_test_run`,
+  `settings_ai_thinking_warning_<id>`, `settings_ai_delete`. The old "AI Model Management" card is gone.
+- **Answers (60A):** `AiSignalScorer.normalizeRawJson` takes the first complete JSON object (string-aware), so Bonsai's
+  "answer, stray `</think>`, answer again" reads; `mendMissingCommas` adds a comma before `"score"`/`"confidence"`/
+  `"summary"`/`"reasons"` on a new line when the JSON doesn't parse (111 of the 123 retries in lab §18); anything else
+  still gets the one retry.
+- **Tests:** unit `LocalModelServiceTest` (switching, legacy prefs, speed test), `AiModelAdvisorTest`, `AiModelTextTest`,
+  `AiModelsStateTest`, `AiSignalScorerTest` (answers), `SettingsViewModelTest`, `OnboardingViewModelTest`; device
+  `UiScreenCoverageTest` (the card), `LocalModelServiceLiveTest` (answer and speed test with whatever model is on the
+  device), `AiScoreOnDeviceMeasurementTest` (any model), and the opt-in `LocalModelDownloadLiveTest`
+  (`-Pandroid.testInstrumentationRunnerArguments.aiModelDownload=<id>`: downloads that model from its real host).
+  `./gradlew pushAiModel -PaiModelPath=…` (a full path) pushes any of the three files (one at a time).
+  `LocalModelService.releaseRuntime()` frees a test's model: several test classes in one process each made a service,
+  and three Gemma runtimes (about 3.8 GB) got the app killed on the 4 GB emulator.
+- **Emulator runs (2026-12-28, temporary AVD: android-36 Google APIs arm64, 4 GB, 12 GB disk; CPU only, the emulator has
+  no GPU; the emulator runs on the M4 Pro, so these speeds are far above a phone's CPU):**
+  | Model | Speed test (tokens a second, prompt / answer) | App memory | One AI score, thinking off / on |
+  |---|---|---|---|
+  | Gemma 4 E2B (downloaded by the app from Hugging Face: 2.6 GB in 154 s, checked) | 173–220 / 66–67 | 2.2–2.3 GB | 8.7 s / 28.2 s |
+  | Bonsai 2 4B | 51.0 / 14.3 | 2.7 GB | 55.7 s / over 5 min (hit the scorer's 5-minute limit: no score) |
+  | Bonsai 2 2B | 131–135 / 33–34 | 1.6–1.7 GB | 14.0 s / 44.4 s |
+  Each answered "Blue" to the sky question. Found on the way: without YNNPACK, Gemma took XNNPACK's path and died with
+  SIGILL (an M4 Mac's emulator reports SVE2 it can't run), so YNNPACK is now on for all three; saved speed-test figures
+  were rounded and didn't read back equal (now full precision).
+
 ## Owner reminders
+- **Each month, check Google's LiteRT-LM releases (answer 51A, 2026-12-28):** the app runs our own LiteRT-LM build
+  (`litertlm/`) because Google's releases can't run Bonsai's 2-bit files fast. When a release can (2-bit weights on the
+  GPU and YNNPACK on the CPU), switch back (`litertlm/VENDORED.md`); rebuild ours sooner only for a serious bug. Before
+  a public release, ask the owner whether to rebuild it for 16 KB memory pages.
 - **Cloud AI option (asked 2026-12-16, answer 84):** phones that can't run Gemma 4 E2B will get a cloud AI option later. Not built yet; remind the owner when the Gemma 4 E2B swap lands and at each phase review.
 
 - **TODO, mid to late 2027 (asked 2026-12-18, answer 108B):** the paper autopilot buys on the AI score's Buy but sells
@@ -800,8 +874,9 @@ From the review of the whole branch (`b2877c3`..`c2447f3`); the owner's answers:
 - `IndicatorAlertEvaluator` — 8-metric threshold crossover detection.
 - `RangeBandCalculator` (RangeBand.kt) — likely-range band and unusual-move flag from up to 5 years of daily closes.
 - `ScoringBars` — which bars the score uses (intraday for Hours/Days, the daily window for Weeks/Months/Years).
-- `AiSignalScorer` — Gemma 4 E2B prompt building, thinking budget, caching, response parsing.
-- `LocalModelService` / `LocalModelSpec` (package `data/translation`, name kept) — the pinned on-device model: download, check, GPU/CPU start, generation.
+- `AiSignalScorer` — AI score prompt building, thinking budget, caching, response parsing (first JSON object, comma mend).
+- `LocalModelService` / `LocalModelSpec` (package `data/translation`, name kept) — the three pinned on-device models: download (one at a time), check, speed test, GPU/CPU start, generation.
+- `AiModelAdvisor` — which model to recommend for the phone right now; `AiModelsState` / `AiModelCard` — Settings' AI model card.
 
 ### Data
 - `StockRepository` — data fetch, caching, intraday accumulation, premarket candles.

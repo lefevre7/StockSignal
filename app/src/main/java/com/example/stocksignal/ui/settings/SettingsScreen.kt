@@ -109,13 +109,15 @@ fun SettingsRoute(viewModel: SettingsViewModel = hiltViewModel()) {
         onImmediatePostsToggle = viewModel::setImmediatePostsEnabled,
         onAiThinkingToggle = viewModel::setAiThinkingEnabled,
         onDeleteAiModel = viewModel::deleteAiModel,
-        onDownloadModel = viewModel::downloadModel,
-        getModelInfo = viewModel::getModelInfo,
-        isModelDownloaded = viewModel.isModelDownloaded(),
+        aiModels = state.aiModels,
+        onDownloadAiModel = viewModel::downloadModel,
+        onRunSpeedTest = viewModel::runSpeedTest,
+        onRefreshAiModels = viewModel::refreshAiModels,
         modelDownloadProgress = state.modelDownloadProgress,
-        isDownloadingModel = state.isDownloadingModel,
+        downloadingModelId = state.downloadingModelId,
         modelRunsOn = state.modelRunsOn,
         askMobileDataForModel = state.askMobileDataForModel,
+        mobileDataMessage = state.mobileDataMessage,
         onDownloadModelOnMobileData = viewModel::downloadModelOnMobileData,
         onCancelModelDownload = viewModel::cancelMobileDataDownload,
         onSendTestNotification = viewModel::sendTestNotification,
@@ -140,11 +142,6 @@ fun SettingsScreen(
     onImmediatePostsToggle: (Boolean) -> Unit,
     onAiThinkingToggle: (Boolean) -> Unit,
     onDeleteAiModel: () -> Unit,
-    onDownloadModel: () -> Unit,
-    getModelInfo: () -> Pair<String, String>,
-    isModelDownloaded: Boolean,
-    modelDownloadProgress: Int?,
-    isDownloadingModel: Boolean,
     onSendTestNotification: () -> Unit,
     onCheckWorkerStatus: () -> Unit,
     onForceScheduleWorkers: () -> Unit,
@@ -156,8 +153,15 @@ fun SettingsScreen(
     onRefreshStooqBlocked: () -> Unit = {},
     modelRunsOn: String? = null,
     askMobileDataForModel: Boolean = false,
+    mobileDataMessage: String? = null,
     onDownloadModelOnMobileData: () -> Unit = {},
-    onCancelModelDownload: () -> Unit = {}
+    onCancelModelDownload: () -> Unit = {},
+    aiModels: AiModelsState = AiModelsState(),
+    onDownloadAiModel: (String) -> Unit = {},
+    onRunSpeedTest: () -> Unit = {},
+    onRefreshAiModels: () -> Unit = {},
+    modelDownloadProgress: Int? = null,
+    downloadingModelId: String? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -173,6 +177,8 @@ fun SettingsScreen(
             if (event == Lifecycle.Event.ON_RESUME) {
                 exactAlarmAllowedState.value = ExactAlarmPermission.isAllowed(context)
                 onRefreshStooqBlocked()
+                // Free memory changes while the app is away, and the recommendation counts it (answer 64).
+                onRefreshAiModels()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -343,54 +349,16 @@ fun SettingsScreen(
         }
 
         item {
-            StockCard {
-                SettingsSectionHeader(text = "AI model")
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = "Gemma 4 E2B runs on your phone for the AI score. It is a 2.6 GB download (Wi-Fi).",
-                    style = MaterialTheme.typography.bodySmall
-                )
-                if (modelRunsOn != null) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "Runs on: $modelRunsOn",
-                        style = MaterialTheme.typography.bodyMedium,
-                        modifier = Modifier.testTag("settings_ai_runs_on")
-                    )
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(text = "Think before scoring", style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            text = "More careful, but about 3 to 6 times slower per stock.",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                    Switch(
-                        checked = settings.aiThinkingEnabled,
-                        onCheckedChange = onAiThinkingToggle,
-                        modifier = Modifier.testTag("settings_ai_thinking")
-                    )
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                TextButton(onClick = onDeleteAiModel) {
-                    Text("Delete AI model")
-                }
-            }
-        }
-
-        item {
-            ModelManagementCard(
-                onDownloadModel = onDownloadModel,
-                getModelInfo = getModelInfo,
-                isModelDownloaded = isModelDownloaded,
-                modelDownloadProgress = modelDownloadProgress,
-                isDownloadingModel = isDownloadingModel
+            AiModelCard(
+                aiModels = aiModels,
+                modelRunsOn = modelRunsOn,
+                thinkingEnabled = settings.aiThinkingEnabled,
+                downloadingModelId = downloadingModelId,
+                downloadProgress = modelDownloadProgress,
+                onAiThinkingToggle = onAiThinkingToggle,
+                onDownloadAiModel = onDownloadAiModel,
+                onRunSpeedTest = onRunSpeedTest,
+                onDeleteAiModel = onDeleteAiModel
             )
         }
 
@@ -550,6 +518,7 @@ fun SettingsScreen(
     // Outside the list, so the question shows wherever the list is scrolled.
     if (askMobileDataForModel) {
         MobileDataDownloadDialog(
+            message = mobileDataMessage ?: "The AI model is a large download. On mobile data it can use a lot of your data plan.",
             onDownloadAnyway = onDownloadModelOnMobileData,
             onCancel = onCancelModelDownload
         )
@@ -557,7 +526,7 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun SettingsSectionHeader(text: String) {
+internal fun SettingsSectionHeader(text: String) {
     Box(
         modifier = Modifier
             .background(
@@ -1091,122 +1060,6 @@ private fun NotificationPermissionCard(
                 color = MaterialTheme.colorScheme.error
             )
         }
-    }
-}
-
-@Composable
-private fun ModelManagementCard(
-    onDownloadModel: () -> Unit,
-    getModelInfo: () -> Pair<String, String>,
-    isModelDownloaded: Boolean,
-    modelDownloadProgress: Int?,
-    isDownloadingModel: Boolean
-) {
-    var showConfirmDialog by remember { mutableStateOf(false) }
-    val (modelName, modelSize) = getModelInfo()
-
-    StockCard {
-        SettingsSectionHeader(text = "AI Model Management")
-        Spacer(modifier = Modifier.height(6.dp))
-        Text(
-            text = "Re-download or update the local LLM for offline AI signal scoring.",
-            style = MaterialTheme.typography.bodySmall
-        )
-        Spacer(modifier = Modifier.height(12.dp))
-        
-        // Model info
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(text = "Model:", style = MaterialTheme.typography.bodyMedium)
-            Text(
-                text = modelName,
-                style = MaterialTheme.typography.bodyMedium,
-                fontFamily = FontFamily.Monospace
-            )
-        }
-        Spacer(modifier = Modifier.height(4.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(text = "Size:", style = MaterialTheme.typography.bodyMedium)
-            Text(
-                text = modelSize,
-                style = MaterialTheme.typography.bodyMedium,
-                fontFamily = FontFamily.Monospace
-            )
-        }
-        Spacer(modifier = Modifier.height(4.dp))
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(text = "Status:", style = MaterialTheme.typography.bodyMedium)
-            Text(
-                text = if (isModelDownloaded) "Downloaded" else "Not downloaded",
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (isModelDownloaded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
-            )
-        }
-        
-        Spacer(modifier = Modifier.height(12.dp))
-        
-        // Download button and progress
-        if (isDownloadingModel && modelDownloadProgress != null) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = "Downloading: $modelDownloadProgress%",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                androidx.compose.material3.LinearProgressIndicator(
-                    progress = { modelDownloadProgress / 100f },
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-        } else {
-            TextButton(
-                onClick = { showConfirmDialog = true },
-                enabled = !isDownloadingModel,
-                modifier = Modifier.testTag("settings_model_download")
-            ) {
-                Text(if (isModelDownloaded) "Re-download Model" else "Download Model")
-            }
-        }
-    }
-
-    if (showConfirmDialog) {
-        androidx.compose.material3.AlertDialog(
-            onDismissRequest = { showConfirmDialog = false },
-            title = { Text("Confirm Download") },
-            text = {
-                Text(
-                    "This will download about 2.6 GB over the network. " +
-                    if (isModelDownloaded) {
-                        "The existing model will be replaced. Continue?"
-                    } else {
-                        "Continue?"
-                    }
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showConfirmDialog = false
-                        onDownloadModel()
-                    }
-                ) {
-                    Text("Download")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showConfirmDialog = false }) {
-                    Text("Cancel")
-                }
-            }
-        )
     }
 }
 

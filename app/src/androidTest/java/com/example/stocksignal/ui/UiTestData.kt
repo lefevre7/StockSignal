@@ -11,6 +11,12 @@ import com.example.stocksignal.data.settings.ScheduleWindowType
 import com.example.stocksignal.data.settings.SignalSensitivity
 import com.example.stocksignal.data.settings.SnoozeDurationOption
 import com.example.stocksignal.data.stooq.model.SearchResult
+import com.example.stocksignal.data.translation.AiModelAdvisor
+import com.example.stocksignal.data.translation.DeviceState
+import com.example.stocksignal.data.translation.LlmBackend
+import com.example.stocksignal.data.translation.LocalModelService
+import com.example.stocksignal.data.translation.LocalModelSpec
+import com.example.stocksignal.ui.settings.AiModelsState
 import com.example.stocksignal.domain.model.AlertDirection
 import com.example.stocksignal.domain.model.AlertSettings
 import com.example.stocksignal.domain.model.AiScoreReason
@@ -366,3 +372,26 @@ internal fun sampleRangeBand() = requireNotNull(
         horizonDays = 63
     )
 )
+
+/**
+ * Settings' AI model card as on the owner's Galaxy S21 FE (5,365 MB, 1,677 MB free, GPU usable): Gemma 4 E2B on the
+ * phone and speed-tested on the GPU; the CPU skipped for lack of free memory.
+ */
+internal fun sampleAiModels(): AiModelsState {
+    val device = DeviceState(totalMemoryMb = 5_365, availableMemoryMb = 1_677, gpuBlockedReason = null)
+    val speed = LocalModelService.SpeedTestResult(
+        modelId = LocalModelSpec.GEMMA_4_E2B.id,
+        gpu = LocalModelService.BackendSpeed(409.8, 19.5, 1_860),
+        cpu = null,
+        chosen = LlmBackend.GPU,
+        gpuNote = null,
+        cpuNote = "it needs about 2.9 GB, more than is free right now"
+    )
+    return AiModelsState.build(
+        models = LocalModelSpec.ALL,
+        active = LocalModelSpec.GEMMA_4_E2B,
+        recommendation = AiModelAdvisor.recommend(device),
+        speedTest = speed,
+        speedTestState = LocalModelService.SpeedTestState.Done(speed)
+    )
+}

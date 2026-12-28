@@ -148,6 +148,11 @@ only in the User-Agent of SEC requests (answer 97A); without one, the app makes 
 
 ## 10. On-device AI: Gemma 4 E2B (answers 45, 74A, 77A, 83C → 104C, 84, 98, 99) — built 2026-12-16
 
+**Since 2026-12-28 (answers 50A–65A):** Gemma 4 E2B is one of three models the user can choose (with Prism ML's
+Bonsai 2 4B and 2B), the app recommends one for the phone and picks GPU or CPU by a speed test, and it runs on our own
+LiteRT-LM build (`litertlm/`). AGENTS.md "AI model choice (2026-12-28)" and `docs/CURRENT_DESIGN.md` §7 have the
+details; this section stays as the record of the Gemma swap.
+
 - **Model:** `gemma-4-E2B-it.litertlm`, 2,588,147,712 bytes, Apache-2.0, from Hugging Face
   `litert-community/gemma-4-E2B-it-litert-lm` pinned at `b3ca0d2f`, SHA-256 `181938105e0eefd105961417e8da75903eacda102c4fce9ce90f50b97139a63c`
   (the same pin as ListenAndLearn). Replaces Gemma 3 1B (584 MB). GitHub can't host it: Git LFS rejects files over

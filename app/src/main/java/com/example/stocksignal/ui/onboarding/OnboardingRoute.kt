@@ -34,6 +34,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -52,6 +53,7 @@ fun OnboardingRoute(
     var selectedHoldingPeriod by rememberSaveable { mutableStateOf(HoldingPeriod.MONTHS) }
     val highlights = remember { onboardingHighlights() }
     val modelDownloadState by viewModel.modelDownloadState.collectAsStateWithLifecycle()
+    val recommendedModel by viewModel.recommendedModel.collectAsStateWithLifecycle()
     val modelAlreadyAvailable = remember { viewModel.isModelAlreadyAvailable() }
     val totalSteps = if (modelAlreadyAvailable) 3 else 4
     val maxStepIndex = totalSteps - 1
@@ -128,12 +130,23 @@ fun OnboardingRoute(
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "StockSignal uses an on-device AI model (Gemma 4 E2B) for its AI score. Your data stays on your phone and it works offline.",
+                            text = "StockSignal uses an on-device AI model for its AI score. Your data stays on your phone and it works offline.",
                             style = MaterialTheme.typography.bodyMedium
                         )
+                        recommendedModel?.let { model ->
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text(
+                                text = model.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.testTag("onboarding_ai_recommendation")
+                            )
+                            Text(text = model.reason, style = MaterialTheme.typography.bodySmall)
+                            Text(text = model.note, style = MaterialTheme.typography.bodySmall)
+                        }
                         Spacer(modifier = Modifier.height(16.dp))
                         Text(
-                            text = "Download size: about 2.6 GB (Wi-Fi)",
+                            text = "Download size: ${recommendedModel?.downloadSize ?: "up to 2.6 GB"} (Wi-Fi). " +
+                                "The other models are in Settings → AI model.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -179,12 +192,17 @@ fun OnboardingRoute(
                             else -> {
                                 if (modelDownloadState.askMobileData) {
                                     MobileDataDownloadDialog(
+                                        message = modelDownloadState.mobileDataMessage
+                                            ?: "The AI model is a large download. On mobile data it can use a lot of your data plan.",
                                         onDownloadAnyway = viewModel::downloadOnMobileData,
                                         onCancel = viewModel::cancelMobileDataDownload
                                     )
                                 }
-                                Button(onClick = { viewModel.downloadModel() }) {
-                                    Text("Start Download")
+                                Button(
+                                    onClick = { viewModel.downloadModel() },
+                                    modifier = Modifier.testTag("onboarding_ai_download")
+                                ) {
+                                    Text(recommendedModel?.let { "Download ${it.label}" } ?: "Start Download")
                                 }
                                 Spacer(modifier = Modifier.height(8.dp))
                                 TextButton(onClick = { stepIndex++ }) {

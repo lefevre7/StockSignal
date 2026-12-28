@@ -24,6 +24,7 @@ import kotlinx.coroutines.withTimeout
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
+import org.json.JSONException
 import org.json.JSONObject
 
 /**
@@ -170,7 +171,7 @@ class AiSignalScorer @Inject constructor(
         Log.d(TAG, "Normalized JSON: ${normalized.take(200)}...")
         
         return try {
-            val json = JSONObject(normalized)
+            val json = parseJsonObject(normalized) ?: return null
             val scoreValue = parseNumber(json.opt("score"))
             if (scoreValue == null) {
                 Log.w(TAG, "Missing or invalid 'score' field")
@@ -218,19 +219,78 @@ class AiSignalScorer @Inject constructor(
         }
     }
 
-    private fun normalizeRawJson(raw: String): String? {
+    /**
+     * The JSON object in a model answer (answer 60A, 2026-12-28): code fences go, curly quotes become plain ones, and the
+     * first complete `{…}` is taken, so an answer written twice still reads (Bonsai 2 2B sometimes writes its answer, a
+     * stray `</think>`, then the answer again; reading to the last `}` took both and failed). An object that never closes
+     * falls back to the last `}`.
+     */
+    internal fun normalizeRawJson(raw: String): String? {
         val stripped = raw
             .replace("```json", "", ignoreCase = true)
             .replace("```", "")
-            .trim()
-        val start = stripped.indexOf('{')
-        val end = stripped.lastIndexOf('}')
-        if (start == -1 || end <= start) return null
-        return stripped.substring(start, end + 1)
             .replace("“", "\"")
             .replace("”", "\"")
             .replace("’", "'")
+            .trim()
+        val start = stripped.indexOf('{')
+        if (start == -1) return null
+        val end = firstObjectEnd(stripped, start) ?: stripped.lastIndexOf('}').takeIf { it > start } ?: return null
+        return stripped.substring(start, end + 1)
     }
+
+    /** Where the object opening at [start] closes, skipping braces inside strings; null when it never closes. */
+    private fun firstObjectEnd(text: String, start: Int): Int? {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (i in start until text.length) {
+            val c = text[i]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == '"' -> inString = false
+                }
+                continue
+            }
+            when (c) {
+                '"' -> inString = true
+                '{' -> depth++
+                '}' -> {
+                    depth--
+                    if (depth == 0) return i
+                }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Parses [text]; if that fails, mends the slip Bonsai 2 2B makes most (no comma between "summary" and "score": 111
+     * of the 123 answers that needed a retry in the forecast lab's §18) and tries once more. Anything else goes to the
+     * retry.
+     */
+    private fun parseJsonObject(text: String): JSONObject? = try {
+        JSONObject(text)
+    } catch (e: JSONException) {
+        val mended = mendMissingCommas(text)
+        if (mended == text) {
+            Log.w(TAG, "AI answer is not valid JSON: ${e.message}")
+            null
+        } else {
+            try {
+                JSONObject(mended).also { Log.d(TAG, "Added a missing comma to the AI answer.") }
+            } catch (again: JSONException) {
+                Log.w(TAG, "AI answer is not valid JSON even with the comma added: ${again.message}")
+                null
+            }
+        }
+    }
+
+    /** `"…"⏎  "score": 5` → `"…",⏎  "score": 5`: a value ending a line, then one of the answer's keys with no comma. */
+    internal fun mendMissingCommas(json: String): String =
+        MISSING_COMMA.replace(json) { m -> m.groupValues[1] + "," + m.groupValues[2] + m.groupValues[3] }
 
     private fun parseNumber(value: Any?): Double? {
         return when (value) {
@@ -550,6 +610,9 @@ class AiSignalScorer @Inject constructor(
     )
 
     companion object {
+        /** A value ending a line (a string, array, object or number), then one of the answer's keys with no comma. */
+        private val MISSING_COMMA = Regex("""(["\]}\d])(\s*\n\s*)("(?:score|confidence|summary|reasons)"\s*:)""")
+
         private const val TAG = "AiSignalScorer"
         private const val MAX_ATTEMPTS = 2
         private const val AI_TEMPERATURE = 0.0f

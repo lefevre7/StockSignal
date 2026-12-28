@@ -18,8 +18,8 @@ abstract class LlmRuntimeModule {
     ): LocalLlmRuntimeFactory
 
     companion object {
-        /** The model the app downloads and runs (tests pass their own small spec). */
+        /** The models the app offers (tests pass their own catalog). */
         @Provides
-        fun provideLocalModelSpec(): LocalModelSpec = LocalModelSpec.GEMMA_4_E2B
+        fun provideLocalModelCatalog(): LocalModelCatalog = LocalModelCatalog(LocalModelSpec.ALL)
     }
 }

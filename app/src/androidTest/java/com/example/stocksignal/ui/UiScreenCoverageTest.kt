@@ -8,6 +8,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.isToggleable
 import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -83,15 +84,14 @@ class UiScreenCoverageTest {
                 onImmediatePostsToggle = {},
                 onAiThinkingToggle = {},
                 onDeleteAiModel = {},
-                onDownloadModel = { downloadModelCount++ },
-                getModelInfo = { "Gemma 4 E2B" to "2468.3 MB" },
-                isModelDownloaded = true,
-                modelDownloadProgress = 42,
-                isDownloadingModel = true,
                 onSendTestNotification = { sendTestCount++ },
                 onCheckWorkerStatus = { checkStatusCount++ },
                 onForceScheduleWorkers = { forceScheduleCount++ },
-                modelRunsOn = "GPU"
+                modelRunsOn = "GPU",
+                aiModels = sampleAiModels(),
+                onDownloadAiModel = { downloadModelCount++ },
+                modelDownloadProgress = 42,
+                downloadingModelId = "bonsai-2-2b"
             )
         }
 
@@ -101,6 +101,11 @@ class UiScreenCoverageTest {
         composeRule.onNodeWithTag("settings_list")
             .performScrollToNode(hasText("Downloading: 42%"))
         assertTrue(composeRule.onAllNodesWithText("Downloading: 42%").fetchSemanticsNodes().isNotEmpty())
+        // While one model downloads, the others can't start.
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_ai_download_bonsai-2-4b"))
+        composeRule.onNodeWithTag("settings_ai_download_bonsai-2-4b").assertIsNotEnabled()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_ai_recommendation"))
+        composeRule.onNodeWithText("Recommended for this phone right now: Gemma 4 E2B on the GPU").assertExists()
         composeRule.onNodeWithTag("settings_list")
             .performScrollToNode(hasTestTag("settings_send_test_notification"))
         composeRule.onNodeWithTag("settings_send_test_notification", useUnmergedTree = true).performClick()
@@ -136,15 +141,11 @@ class UiScreenCoverageTest {
                 onImmediatePostsToggle = {},
                 onAiThinkingToggle = {},
                 onDeleteAiModel = {},
-                onDownloadModel = {},
-                getModelInfo = { "Gemma 4 E2B" to "Not downloaded" },
-                isModelDownloaded = false,
-                modelDownloadProgress = null,
-                isDownloadingModel = false,
                 onSendTestNotification = {},
                 onCheckWorkerStatus = {},
                 onForceScheduleWorkers = {},
                 askMobileDataForModel = ask,
+                mobileDataMessage = "Bonsai 2 2B is a 519 MB download. On mobile data it can use a lot of your data plan.",
                 onDownloadModelOnMobileData = {
                     downloadAnyway++
                     ask = false
@@ -157,6 +158,8 @@ class UiScreenCoverageTest {
         }
 
         composeRule.onNodeWithText("Not on Wi-Fi").assertIsDisplayed()
+        composeRule.onNodeWithText("Bonsai 2 2B is a 519 MB download. On mobile data it can use a lot of your data plan.")
+            .assertIsDisplayed()
         composeRule.onNodeWithTag("ai_model_download_anyway").performClick()
         composeRule.waitUntil(timeoutMillis = 5_000) {
             composeRule.onAllNodesWithText("Not on Wi-Fi").fetchSemanticsNodes().isEmpty()
@@ -169,6 +172,67 @@ class UiScreenCoverageTest {
 
         assertEquals(1, downloadAnyway)
         assertEquals(1, cancelled)
+    }
+
+    @Test
+    fun settingsScreen_aiModelCard_switchesModelsAndRunsTheSpeedTest() {
+        val downloads = mutableListOf<String>()
+        var speedTests = 0
+        var deletes = 0
+
+        composeRule.setStockSignalContent {
+            SettingsScreen(
+                settings = sampleAppSettings(),
+                onHoldingPeriodChange = {},
+                onFrequencyChange = {},
+                onNotificationTypeToggle = { _, _ -> },
+                onQuietHoursToggle = {},
+                onQuietHoursChange = { _, _ -> },
+                onScheduleWindowChange = {},
+                onWeeklyDayChange = {},
+                onSnoozeDurationChange = {},
+                onSignalSensitivityChange = {},
+                onImmediatePostsToggle = {},
+                onAiThinkingToggle = {},
+                onDeleteAiModel = { deletes++ },
+                onSendTestNotification = {},
+                onCheckWorkerStatus = {},
+                onForceScheduleWorkers = {},
+                modelRunsOn = "GPU",
+                aiModels = sampleAiModels(),
+                onDownloadAiModel = { downloads += it },
+                onRunSpeedTest = { speedTests++ }
+            )
+        }
+
+        val list = composeRule.onNodeWithTag("settings_list")
+        list.performScrollToNode(hasTestTag("settings_ai_recommendation_reason"))
+        composeRule.onNodeWithTag("settings_ai_recommendation_reason").assertExists()
+        list.performScrollToNode(hasTestTag("settings_ai_model_gemma-4-e2b"))
+        composeRule.onNodeWithText("Gemma 4 E2B (on this phone, recommended)").assertExists()
+        composeRule.onNodeWithText("Measured on this phone's GPU.").assertExists()
+        list.performScrollToNode(hasTestTag("settings_ai_thinking_warning_bonsai-2-2b"))
+        composeRule.onNodeWithText("Thinking lowers this model's accuracy (83% → 71% correct on our tests).").assertExists()
+
+        list.performScrollToNode(hasTestTag("settings_ai_download_bonsai-2-2b"))
+        composeRule.onNodeWithTag("settings_ai_download_bonsai-2-2b").performScrollTo().performClick()
+        // The confirm dialog opens in its own window a moment after the tap.
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            composeRule.onAllNodesWithTag("settings_ai_download_confirm").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithText("Download Bonsai 2 2B?").assertExists()
+        composeRule.onNodeWithTag("settings_ai_download_confirm").performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) { downloads.isNotEmpty() }
+
+        list.performScrollToNode(hasTestTag("settings_ai_speed_test_run"))
+        composeRule.onNodeWithTag("settings_ai_speed_test").assertExists()
+        composeRule.onNodeWithTag("settings_ai_speed_test_run").performScrollTo().performClick()
+        list.performScrollToNode(hasTestTag("settings_ai_delete"))
+        composeRule.onNodeWithTag("settings_ai_delete").performScrollTo().performClick()
+
+        assertEquals(listOf("bonsai-2-2b"), downloads)
+        assertEquals(1, speedTests)
+        assertEquals(1, deletes)
     }
 
     @Test
@@ -191,11 +255,6 @@ class UiScreenCoverageTest {
                 onImmediatePostsToggle = {},
                 onAiThinkingToggle = {},
                 onDeleteAiModel = {},
-                onDownloadModel = {},
-                getModelInfo = { "Gemma 4 E2B" to "Not downloaded" },
-                isModelDownloaded = false,
-                modelDownloadProgress = null,
-                isDownloadingModel = false,
                 onSendTestNotification = {},
                 onCheckWorkerStatus = {},
                 onForceScheduleWorkers = {}
