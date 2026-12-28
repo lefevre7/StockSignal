@@ -38,10 +38,11 @@ Purpose: Architecture and workflow reference for contributors.
 - Market movers: TTL 10 minutes.
 - Overview/fundamentals: TTL 10 minutes (`StockRepository.isOverviewStale`; the owner chose to keep 10 minutes on 2026-12-16).
 
-## Test Coverage Status (2026-12-18)
+## Test Coverage Status (2026-12-28)
 
-- **Unit tests:** 744 tests across 84 test files, **0 failures** (12 skipped: opt-in lab exports and live tests) — run with `./gradlew testDebugUnitTest`
-- **Instrumented tests:** 74 tests in 17 androidTest files covering all navigable screens + Android-bound features (2 skipped unless the 2.6 GB model is on the device) — `./gradlew connectedDebugAndroidTest` on the `4GB_Ram` emulator started with `-memory 4096 -no-snapshot`
+- **Unit tests:** 787 tests across 86 test files, **0 failures** (12 skipped: opt-in lab exports and live tests) — run with `./gradlew testDebugUnitTest`
+- **Instrumented tests:** 77 tests in 18 androidTest files covering all navigable screens + Android-bound features (4 skipped unless an AI model is on the device; `LocalModelDownloadLiveTest` also needs `aiModelDownload`) — `./gradlew connectedDebugAndroidTest` on the `4GB_Ram` emulator started with `-memory 4096 -no-snapshot` (the 2.6 GB Gemma needs a bigger disk than its 6 GB; see "AI model choice")
+- **Merged coverage (2026-12-28):** 79.8% of lines, 61.5% of branches (the 100% gate behind `check` still fails, as before)
 - **Bug fixed:** `SettingsRepository.toAppSettings()` — `selectedChartRange` now correctly defaults to holding-period-appropriate range (was always defaulting to `ONE_DAY`)
 - **Key new test files added this session:**
   - `StockRepositoryTest` — cache hit/stale/forceRefresh, intraday vs. daily routing, accumulateIntradayData branches
@@ -828,7 +829,10 @@ forecast lab its AI score did no better than Gemma's (lab §18, 2026-12-26: Bons
   | Gemma 4 E2B (downloaded by the app from Hugging Face: 2.6 GB in 154 s, checked) | 173–220 / 66–67 | 2.2–2.3 GB | 8.7 s / 28.2 s |
   | Bonsai 2 4B | 51.0 / 14.3 | 2.7 GB | 55.7 s / over 5 min (hit the scorer's 5-minute limit: no score) |
   | Bonsai 2 2B | 131–135 / 33–34 | 1.6–1.7 GB | 14.0 s / 44.4 s |
-  Each answered "Blue" to the sky question. Found on the way: without YNNPACK, Gemma took XNNPACK's path and died with
+  Each answered "Blue" to the sky question. After the push, the app downloaded both Bonsai files from their pinned
+  Git LFS links (`LocalModelDownloadLiveTest`): the 2B (519 MB) in 22 s and the 4B (1.2 GB) in 46 s, both passing the
+  size and SHA-256 check, then the speed test (CPU 134 / 34.8 and 47.1 / 13.8) and an answer. The temporary AVD was
+  deleted afterwards. Found on the way: without YNNPACK, Gemma took XNNPACK's path and died with
   SIGILL (an M4 Mac's emulator reports SVE2 it can't run), so YNNPACK is now on for all three; saved speed-test figures
   were rounded and didn't read back equal (now full precision).
 
